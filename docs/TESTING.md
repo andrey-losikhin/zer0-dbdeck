@@ -245,6 +245,14 @@ G_DEBUG=fatal-criticals tests/run-headless.sh cargo test --locked --bin zer0-dbd
 G_DEBUG=fatal-criticals tests/run-headless.sh cargo test --locked --bin zer0-dbdeck webkit_grid_interactions -- --ignored --test-threads=1
 ```
 
+Run the SQL-to-table viewport regression with PostgreSQL configured as above.
+The default launcher uses KWin directly. Set `DBDECK_TEST_HYPRLAND=1` to run the
+same scenario under Hyprland 0.55+ nested inside KWin.
+
+```sh
+DBDECK_TEST_HYPRLAND=1 tests/run-headless.sh cargo test --locked --bin zer0-dbdeck sql_then_table_renders_second_grid -- --ignored --test-threads=1
+```
+
 Other focused scenarios include `application_staged_save_discard_and_paging`,
 `sql_result_staging_and_delete` and `popup_dismissal_and_file_locations`.
 Do not run all ignored GUI tests in one process: GTK state is process-global.

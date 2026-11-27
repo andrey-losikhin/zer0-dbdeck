@@ -658,6 +658,63 @@ enum GridScenario {
     SavedViews,
     Relations,
     CellPreview,
+    NarrowWindow,
+    SqlThenTable,
+}
+
+#[test]
+#[ignore = "requires a GTK display and PostgreSQL test fixtures"]
+fn sql_then_table_renders_second_grid() {
+    run_application_grid_scenarios(GridScenario::SqlThenTable);
+}
+
+fn visible_grid_rows(grid: &TabulatorGrid) -> serde_json::Value {
+    js(
+        grid,
+        r#"(() => {
+            if (!innerWidth || !innerHeight) return null;
+            return [...document.querySelectorAll('.tabulator-row')].filter(row => {
+                const {left, top, height} = row.getBoundingClientRect();
+                return height > 0 && row.contains(document.elementFromPoint(left + 5, top + height / 2));
+            }).map(row => [...row.querySelectorAll('[tabulator-field]')].map(cell => cell.innerText));
+        })()"#,
+    )
+}
+
+#[test]
+#[ignore = "requires a GTK display and PostgreSQL test fixtures"]
+fn narrow_table_window_keeps_buttons_visible() {
+    run_application_grid_scenarios(GridScenario::NarrowWindow);
+}
+
+fn check_narrow_table_buttons(ui: &Ui, key: &str) {
+    let body: gtk::Paned = first_widget_of_type(ui.window.upcast_ref()).unwrap();
+    let (_, _, page) = find_table_page(ui, key).unwrap();
+    let footer = page.last_child().unwrap();
+    let export = footer
+        .last_child()
+        .unwrap()
+        .downcast::<gtk::MenuButton>()
+        .unwrap();
+    assert_eq!(export.label().as_deref(), Some("Экспорт CSV"));
+    let reset = ui.table_filter_panels.borrow()[key].clear.clone();
+    body.set_position(470);
+    until(|| body.position() == 470);
+    for width in [930, 860] {
+        ui.window.set_default_size(width, 700);
+        until(|| ui.window.width() == width && ui.window.height() == 700);
+        assert!(body.position() < 470 || width == 930);
+        for widget in [reset.upcast_ref::<gtk::Widget>(), export.upcast_ref()] {
+            let bounds = widget.compute_bounds(&ui.window).unwrap();
+            let right = bounds.x() + bounds.width();
+            assert!(
+                right <= width as f32,
+                "{width}x700 button extends to {right}: {bounds:?}"
+            );
+        }
+    }
+    export.popup();
+    assert!(export.popover().unwrap().is_visible());
 }
 
 fn run_application_grid_scenarios(scenario: GridScenario) {
@@ -682,6 +739,9 @@ fn run_application_grid_scenarios(scenario: GridScenario) {
         };
         let pool = sqlx::postgres::PgPoolOptions::new().max_connections(1)
             .idle_timeout(None).max_lifetime(None).connect_with(options).await.unwrap();
+        if scenario == GridScenario::SqlThenTable {
+            return (pool, None);
+        }
         sqlx::query("CREATE TEMP TABLE dbdeck_grid_test (id integer PRIMARY KEY, value text NOT NULL)").execute(&pool).await.unwrap();
         sqlx::query("INSERT INTO dbdeck_grid_test SELECT i, 'original-' || i FROM generate_series(1, 260) i").execute(&pool).await.unwrap();
         if scenario == GridScenario::CellPreview {
@@ -695,7 +755,7 @@ fn run_application_grid_scenarios(scenario: GridScenario) {
                 .execute(&pool).await.unwrap();
         }
         let schema: String = sqlx::query_scalar("SELECT pg_my_temp_schema()::regnamespace::text").fetch_one(&pool).await.unwrap();
-        (pool, DbObject {schema, name:"dbdeck_grid_test".to_owned(), kind:database::DbObjectKind::Table})
+        (pool, Some(DbObject {schema, name:"dbdeck_grid_test".to_owned(), kind:database::DbObjectKind::Table}))
     });
     let app = adw::Application::builder()
         .application_id("io.github.dbdeck.grid-test")
@@ -721,8 +781,6 @@ fn run_application_grid_scenarios(scenario: GridScenario) {
         transport: Default::default(),
     };
     let session_key = profile_session_key(&profile);
-    let group_key = workspace_ui::key(&profile, Some(&object.schema));
-    let key = format!("{}:{}.{}", session_key, object.schema, object.name);
     ui.sessions.borrow_mut().insert(
         session_key.clone(),
         (profile.clone(), DbPool::PostgreSql(pool.clone())),
@@ -730,15 +788,72 @@ fn run_application_grid_scenarios(scenario: GridScenario) {
     *ui.current_profile.borrow_mut() = Some(profile);
     *ui.pool.borrow_mut() = Some(DbPool::PostgreSql(pool.clone()));
     ui.landing.set_visible(false);
+    if matches!(
+        scenario,
+        GridScenario::NarrowWindow | GridScenario::SqlThenTable
+    ) {
+        ui.window.present();
+    }
+    let object = if let Some(object) = object {
+        object
+    } else {
+        create_sql_tab(&ui, &session_key);
+        let sql_id = ui.sql_tabs.borrow().keys().next().unwrap().clone();
+        let sql_grid = ui.sql_tabs.borrow()[&sql_id].tabulator.clone();
+        ui.sql_tabs.borrow()[&sql_id]
+            .buffer
+            .set_text("SELECT i AS id FROM generate_series(1, 4) AS i");
+        run_sql_tab(&ui, &sql_id);
+        until(|| {
+            sql_grid.webview.is_mapped()
+                && visible_grid_rows(&sql_grid) == serde_json::json!([["1"], ["2"], ["3"], ["4"]])
+        });
+        // SQL tabs detach their connection. Create the fixture on the pool connection
+        // that the table browser will use after the SQL tab has acquired its own.
+        runtime.block_on(async {
+            sqlx::raw_sql(
+                "CREATE TEMP TABLE dbdeck_grid_test (id integer PRIMARY KEY, value text NOT NULL);
+                 INSERT INTO dbdeck_grid_test VALUES (1, 'Anna'), (2, 'Boris')",
+            )
+            .execute(&pool)
+            .await
+            .unwrap();
+            DbObject {
+                schema: sqlx::query_scalar("SELECT pg_my_temp_schema()::regnamespace::text")
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap(),
+                name: "dbdeck_grid_test".to_owned(),
+                kind: database::DbObjectKind::Table,
+            }
+        })
+    };
+    let group_key = workspace_ui::key_from_session(&session_key, Some(&object.schema));
+    let key = format!("{}:{}.{}", session_key, object.schema, object.name);
     open_table(&ui, object.clone(), true);
     until(|| ui.table_data.borrow().get(&key).is_some());
     let grid = ui.tabulator_grids.borrow().get(&key).unwrap().clone();
+    if scenario == GridScenario::SqlThenTable {
+        until(|| {
+            grid.webview.is_mapped()
+                && grid.webview.width() > 0
+                && grid.webview.height() > 0
+                && visible_grid_rows(&grid) == serde_json::json!([["1", "Anna"], ["2", "Boris"]])
+        });
+        ui.window.close();
+        return;
+    }
     until(|| {
         js(
             &grid,
             "Boolean(typeof table !== 'undefined' && table && !updatingData)",
         ) == true
     });
+    if scenario == GridScenario::NarrowWindow {
+        check_narrow_table_buttons(&ui, &key);
+        ui.window.close();
+        return;
+    }
     if scenario == GridScenario::CellPreview {
         let generation = grid.generation().unwrap();
         handle_tabulator_message(

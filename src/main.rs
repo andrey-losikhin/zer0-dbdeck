@@ -517,6 +517,8 @@ fn build_window(app: &adw::Application, runtime: Arc<tokio::runtime::Runtime>) -
     body.set_resize_start_child(false);
     // Иначе Paned сжимает левую часть и обрезает полосу иконок.
     body.set_shrink_start_child(false);
+    // Оставляем рабочей области место для кнопок при сужении окна.
+    body.set_shrink_end_child(false);
     let left_area = gtk::Box::new(gtk::Orientation::Horizontal, 0);
     let navigation_rail = gtk::Box::new(gtk::Orientation::Vertical, 12);
     navigation_rail.set_size_request(54, -1);

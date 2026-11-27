@@ -28,5 +28,9 @@ Notable user-facing changes are recorded here. The project uses
   uses cursor pagination for supported primary-key orders.
 - Table CSV exports use distinct suggested filenames for shown rows and all rows.
 
+### Fixed
+
+- Resizing the sidebar in a narrow window preserves space for the table controls.
+
 No release tag or prebuilt package has been published as part of the initial
 repository setup. See Git history for subsequent development changes.
