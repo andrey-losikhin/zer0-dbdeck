@@ -4,6 +4,178 @@ use grid_app_tests::until;
 
 #[test]
 #[ignore = "requires headless GTK and local PostgreSQL at 127.0.0.1:55432"]
+fn application_reconnects_before_sql_and_table_refresh() {
+    gtk::init().unwrap();
+    adw::init().unwrap();
+    let runtime = Arc::new(tokio::runtime::Runtime::new().unwrap());
+    let _tokio = runtime.enter();
+    let profile: ConnectionProfile = serde_json::from_value(serde_json::json!({
+        "id":"reconnect-ui", "name":"Reconnect SQL", "kind":"postgre_sql", "host":"127.0.0.1",
+        "port":55432, "database":"dbdeck_test", "username":"dbdeck_test",
+        "environment":"local", "color":"#ffffff", "read_only":false, "tls_mode":"disabled"
+    }))
+    .unwrap();
+    let password = std::env::var("DBDECK_PG_PASSWORD").unwrap();
+    let previous = runtime
+        .block_on(DbPool::connect(&profile, &password))
+        .unwrap();
+    let DbPool::PostgreSql(pool) = &previous else {
+        unreachable!();
+    };
+    let mut listener = runtime.block_on(async {
+        let mut listener = sqlx::postgres::PgListener::connect_with(pool)
+            .await
+            .unwrap();
+        listener.listen("dbdeck_ui_reconnect").await.unwrap();
+        listener
+    });
+    let app = adw::Application::builder()
+        .application_id("io.github.dbdeck.reconnect-test")
+        .build();
+    app.register(None::<&gtk::gio::Cancellable>).unwrap();
+    let ui = build_window(&app, runtime.clone());
+    ui.store
+        .borrow_mut()
+        .as_mut()
+        .unwrap()
+        .unlock_or_create_vault("fixture password")
+        .unwrap();
+    let key = profile_session_key(&profile);
+    ui.sessions
+        .borrow_mut()
+        .insert(key.clone(), (profile.clone(), previous.clone()));
+    ui.store
+        .borrow_mut()
+        .as_mut()
+        .unwrap()
+        .profiles
+        .push(profile.clone());
+    let other_profile = ConnectionProfile {
+        database: "postgres".to_owned(),
+        ..profile.clone()
+    };
+    let other_key = profile_session_key(&other_profile);
+    let other = runtime
+        .block_on(DbPool::connect(&other_profile, &password))
+        .unwrap();
+    ui.sessions
+        .borrow_mut()
+        .insert(other_key.clone(), (other_profile, other.clone()));
+    *ui.current_profile.borrow_mut() = Some(profile.clone());
+    *ui.pool.borrow_mut() = Some(previous.clone());
+    create_sql_tab(&ui, &key);
+    let id = ui.sql_tabs.borrow().keys().next().unwrap().clone();
+    let buffer = ui.sql_tabs.borrow()[&id].buffer.clone();
+
+    mark_connection_lost(&ui, &key, &previous);
+    assert!(!ui.broken_sessions.borrow().contains(&other_key));
+    buffer.set_text("SELECT pg_notify('dbdeck_ui_reconnect', 'obsolete')");
+    run_sql_tab(&ui, &id);
+    buffer.set_text("SELECT pg_notify('dbdeck_ui_reconnect', 'once')");
+    run_sql_tab(&ui, &id);
+    run_sql_tab(&ui, &id);
+    until(|| {
+        let tabs = ui.sql_tabs.borrow();
+        let tab = &tabs[&id];
+        tab.run_button.is_sensitive() && tab.result.is_some() && !tab.error_message.is_visible()
+    });
+    let current = ui.sessions.borrow()[&key].1.clone();
+    assert!(!previous.same_pool(&current));
+    assert!(other.same_pool(&ui.sessions.borrow()[&other_key].1));
+    assert!(!ui.broken_sessions.borrow().contains(&key));
+    let received = runtime
+        .block_on(async { tokio::time::timeout(Duration::from_secs(2), listener.recv()).await })
+        .unwrap()
+        .unwrap();
+    assert_eq!(received.payload(), "once");
+    assert!(
+        runtime
+            .block_on(async {
+                tokio::time::timeout(Duration::from_millis(250), listener.recv()).await
+            })
+            .is_err()
+    );
+
+    mark_connection_lost(&ui, &key, &previous);
+    assert!(!ui.broken_sessions.borrow().contains(&key));
+    mark_connection_lost(&ui, &key, &current);
+    assert!(ui.broken_sessions.borrow().contains(&key));
+    buffer.set_text("SELECT pg_notify('dbdeck_ui_reconnect', 'obsolete')");
+    run_sql_tab(&ui, &id);
+    buffer.set_text("SELECT 2");
+    until(|| !ui.reconnect_actions.borrow().contains_key(&key));
+    assert!(!ui.broken_sessions.borrow().contains(&key));
+    assert_eq!(
+        ui.sql_tabs.borrow()[&id].executed_sql.as_deref(),
+        Some("SELECT pg_notify('dbdeck_ui_reconnect', 'once')")
+    );
+
+    let table_key = format!("{key}:pg_catalog.pg_namespace");
+    open_table(
+        &ui,
+        DbObject {
+            schema: "pg_catalog".to_owned(),
+            name: "pg_namespace".to_owned(),
+            kind: database::DbObjectKind::Table,
+        },
+        true,
+    );
+    until(|| ui.table_data.borrow().contains_key(&table_key));
+    let request = ui.table_requests.borrow()[&table_key].clone();
+    let current = ui.sessions.borrow()[&key].1.clone();
+    mark_connection_lost(&ui, &key, &current);
+    reload_table_view_with_recovery(&ui, &table_key, false);
+    assert!(!ui.reconnect_actions.borrow().contains_key(&key));
+    reload_table_view(&ui, &table_key);
+    until(|| {
+        ui.table_requests.borrow()[&table_key] != request
+            && ui.table_edit_states.borrow()[&table_key]
+                .load_started
+                .get()
+                .is_none()
+    });
+    assert!(!ui.broken_sessions.borrow().contains(&key));
+    assert!(!current.same_pool(&ui.sessions.borrow()[&key].1));
+    assert_eq!(ui.status.text(), "Готово");
+    let latest_request = ui.table_requests.borrow()[&table_key].clone();
+    handle_event(
+        &ui,
+        Event::TableLoaded(
+            table_key,
+            latest_request,
+            current,
+            None,
+            Err("ошибка прежнего пула".to_owned()),
+        ),
+    );
+    assert_eq!(ui.status.text(), "Готово");
+
+    buffer.set_text("BEGIN; SELECT 1");
+    run_sql_tab(&ui, &id);
+    until(|| ui.sql_tabs.borrow()[&id].run_button.is_sensitive());
+    let session = ui.sql_tabs.borrow()[&id].session.clone();
+    assert!(session.has_pending_transaction());
+    let current = ui.sessions.borrow()[&key].1.clone();
+    mark_connection_lost(&ui, &key, &current);
+    let exit_confirmation = || {
+        ui.window.close();
+        gtk::Window::list_toplevels()
+            .into_iter()
+            .filter_map(|window| window.downcast::<gtk::MessageDialog>().ok())
+            .find(|dialog| {
+                dialog.is_visible() && dialog.text().as_deref() == Some("Выйти из DBDeck?")
+            })
+            .unwrap()
+    };
+    exit_confirmation().response(gtk::ResponseType::Cancel);
+    assert!(ui.window.is_visible());
+    assert!(session.has_pending_transaction());
+    exit_confirmation().response(gtk::ResponseType::Accept);
+    until(|| app.windows().is_empty() && !session.has_pending_transaction());
+}
+
+#[test]
+#[ignore = "requires headless GTK and local PostgreSQL at 127.0.0.1:55432"]
 fn application_postgres_idle_recovery_messages() {
     use sql_session::postgres_idle_eof::{Proxy, mark_idle, session};
 

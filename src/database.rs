@@ -545,6 +545,25 @@ impl DbPool {
         .map_err(|error| format_database_error(&error.to_string()))
     }
 
+    /// Reopen the current database using its connection options and transport.
+    pub async fn reopen(&self) -> Result<Self, String> {
+        match self {
+            Self::PostgreSql(pool) => pool
+                .options()
+                .clone()
+                .connect_with((*pool.connect_options()).clone())
+                .await
+                .map(Self::PostgreSql),
+            Self::MySql(pool) => pool
+                .options()
+                .clone()
+                .connect_with((*pool.connect_options()).clone())
+                .await
+                .map(Self::MySql),
+        }
+        .map_err(|error| format_database_error(&error.to_string()))
+    }
+
     pub async fn check(&self) -> Result<(), DbError> {
         match self {
             Self::PostgreSql(pool) => sqlx::query("SELECT 1")

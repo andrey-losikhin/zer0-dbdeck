@@ -85,19 +85,26 @@ enum Event {
     ServerIcon(String, &'static str),
     /// A DB call proved the connection of this session key is gone. Always sent
     /// before the regular result event of the same call.
-    ConnectionLost(String),
+    ConnectionLost(String, DbPool),
     /// Fresh pools for every session key of a profile; applied all at once or not at all.
     Reconnected(String, Result<Vec<(String, DbPool)>, String>),
+    SessionReconnected {
+        profile_id: String,
+        session_key: String,
+        previous: DbPool,
+        result: Result<DbPool, String>,
+    },
     TablesLoaded(u64, u64, Result<TableCatalog, String>),
     DatabasesLoaded(u64, u64, Result<Vec<String>, String>),
     NamespaceChoices(String, u64, Result<Vec<String>, String>),
     TableLoaded(
         String,
         String,
-        Option<(SavedViewLayout, DbPool)>,
+        DbPool,
+        Option<SavedViewLayout>,
         Result<TableData, String>,
     ),
-    TablePageLoaded(String, String, usize, Result<TableData, String>),
+    TablePageLoaded(String, String, DbPool, usize, Result<TableData, String>),
     TableEditsSaved(String, Result<u64, String>),
     TableRowChanged(String, String, Result<u64, String>),
     SqlQueryFinished(
@@ -148,6 +155,67 @@ enum RetryAction {
     ExpandNode(ConnectionProfile),
 }
 
+/// An explicit user action stopped before it could use a broken pool.
+#[derive(Debug)]
+enum AfterReconnect {
+    Sql {
+        tab_id: String,
+        session_id: usize,
+        editor_text: String,
+        sql: String,
+        mode: SqlRunMode,
+    },
+    LoadTable {
+        key: String,
+        request_id: Option<String>,
+        saved_view: Option<SavedViewLayout>,
+    },
+}
+
+impl AfterReconnect {
+    fn still_requested(&self, ui: &Ui) -> bool {
+        match self {
+            Self::Sql {
+                tab_id,
+                session_id,
+                editor_text,
+                ..
+            } => ui.sql_tabs.borrow().get(tab_id).is_some_and(|tab| {
+                tab.session.identity() == *session_id
+                    && sql_editor_text(&tab.buffer) == *editor_text
+            }),
+            Self::LoadTable {
+                key, request_id, ..
+            } => {
+                ui.table_profiles.borrow().contains_key(key)
+                    && ui.table_requests.borrow().get(key) == request_id.as_ref()
+            }
+        }
+    }
+
+    fn retry_id(&self) -> String {
+        match self {
+            Self::Sql { tab_id, .. } => format!("sql:{tab_id}"),
+            Self::LoadTable { key, .. } => format!("table:{key}"),
+        }
+    }
+
+    fn run(self, ui: &Rc<Ui>) {
+        match self {
+            Self::Sql {
+                tab_id, sql, mode, ..
+            } => {
+                run_sql_tab_policy(ui, &tab_id, Some(sql), false, mode);
+            }
+            Self::LoadTable {
+                key, saved_view, ..
+            } => {
+                load_table_view(ui, &key, saved_view);
+            }
+        }
+    }
+}
+
 impl RetryAction {
     fn id(&self) -> String {
         match self {
@@ -182,10 +250,10 @@ struct Ui {
     connection_banner: adw::Banner,
     broken_sessions: RefCell<HashSet<String>>,
     reconnecting: RefCell<HashSet<String>>,
+    reconnect_actions: RefCell<HashMap<String, Vec<AfterReconnect>>>,
     banner_profile: RefCell<Option<String>>,
     pending_retry: RefCell<HashMap<String, Vec<RetryAction>>>,
     last_active: RefCell<HashMap<String, std::time::Instant>>,
-    recovered_at: RefCell<HashMap<String, std::time::Instant>>,
     remember_unlock_button: gtk::Button,
     unlock_provider: gtk::ComboBoxText,
     storage_path_label: gtk::Label,
@@ -872,10 +940,10 @@ fn build_window(app: &adw::Application, runtime: Arc<tokio::runtime::Runtime>) -
         connection_banner,
         broken_sessions: RefCell::new(HashSet::new()),
         reconnecting: RefCell::new(HashSet::new()),
+        reconnect_actions: RefCell::new(HashMap::new()),
         banner_profile: RefCell::new(None),
         pending_retry: RefCell::new(HashMap::new()),
         last_active: RefCell::new(HashMap::new()),
-        recovered_at: RefCell::new(HashMap::new()),
     });
     tab_strip::bind(&ui);
     let weak = Rc::downgrade(&ui);
@@ -1137,22 +1205,23 @@ fn build_window(app: &adw::Application, runtime: Arc<tokio::runtime::Runtime>) -
     });
     let weak = Rc::downgrade(&ui);
     ui.window.connect_close_request(move |_| {
-        if let Some(ui) = weak.upgrade() {
-            let pending = ui.sql_tabs.borrow().values().any(|tab| !tab.run_button.is_sensitive() || tab.session.has_pending_transaction());
-            if pending {
-                show_error_dialog(&ui, "SQL-сессия ещё используется", "Остановите выполнение и завершите транзакции через Commit или Rollback перед выходом.");
-                return gtk::glib::Propagation::Stop;
-            }
-            let profiles: HashSet<_> = ui.sql_tabs.borrow().values().map(|t| t.profile_id.clone()).collect();
-            for profile in profiles {
-                if let Err(error) = sql_history_ui::save_drafts(&ui, &profile) { show_error_dialog(&ui, "SQL-вкладки не сохранены", &error); return gtk::glib::Propagation::Stop; }
-            }
-            if let Err(error) = ui.layout.borrow().save() { eprintln!("{error}"); }
-            if let Some(cancel) = ui.transfer_cancel.borrow().as_ref() { cancel.request(); }
-            let sessions: Vec<_> = ui.sql_tabs.borrow().values().map(|t| t.session.clone()).collect();
-            for session in sessions { ui.runtime.spawn(async move { session.close().await; }); }
+        let Some(ui) = weak.upgrade() else {
+            return gtk::glib::Propagation::Proceed;
+        };
+        let busy = ui
+            .sql_tabs
+            .borrow()
+            .values()
+            .any(|tab| !tab.run_button.is_sensitive() || tab.session.has_pending_transaction());
+        if busy {
+            confirm_exit(&ui);
+            return gtk::glib::Propagation::Stop;
         }
-        gtk::glib::Propagation::Proceed
+        if prepare_exit(&ui) {
+            gtk::glib::Propagation::Proceed
+        } else {
+            gtk::glib::Propagation::Stop
+        }
     });
     shortcuts::install(&ui);
     storage_ui::install(&ui, &import_gopass);
@@ -1161,6 +1230,66 @@ fn build_window(app: &adw::Application, runtime: Arc<tokio::runtime::Runtime>) -
         show_error_dialog(&ui, "Ошибка настроек", &error);
     }
     ui
+}
+
+fn confirm_exit(ui: &Rc<Ui>) {
+    let dialog = gtk::MessageDialog::builder()
+        .transient_for(&ui.window)
+        .destroy_with_parent(true)
+        .modal(true)
+        .message_type(gtk::MessageType::Warning)
+        .text("Выйти из DBDeck?")
+        .secondary_text("DBDeck прервёт активные запросы и закроет SQL-сессии. Открытые транзакции будут отменены. Если сервер успел выполнить запрос, его изменения могут сохраниться.")
+        .build();
+    dialog.add_button("Остаться", gtk::ResponseType::Cancel);
+    dialog
+        .add_button("Выйти", gtk::ResponseType::Accept)
+        .add_css_class("destructive-action");
+    dialog.set_default_response(gtk::ResponseType::Cancel);
+    let weak = Rc::downgrade(ui);
+    dialog.connect_response(move |dialog, response| {
+        dialog.close();
+        if response == gtk::ResponseType::Accept
+            && let Some(ui) = weak.upgrade()
+            && prepare_exit(&ui)
+        {
+            ui.window.destroy();
+        }
+    });
+    dialogs::install(&dialog);
+    dialog.present();
+}
+
+fn prepare_exit(ui: &Rc<Ui>) -> bool {
+    let profiles: HashSet<_> = ui
+        .sql_tabs
+        .borrow()
+        .values()
+        .map(|tab| tab.profile_id.clone())
+        .collect();
+    for profile in profiles {
+        if let Err(error) = sql_history_ui::save_drafts(ui, &profile) {
+            show_error_dialog(ui, "SQL-вкладки не сохранены", &error);
+            return false;
+        }
+    }
+    if let Err(error) = ui.layout.borrow().save() {
+        eprintln!("{error}");
+    }
+    if let Some(cancel) = ui.transfer_cancel.borrow().as_ref() {
+        cancel.request();
+    }
+    for tab in ui.sql_tabs.borrow().values() {
+        if let Some(plan) = &tab.running_plan {
+            plan.request_cancel();
+        }
+        let session = tab.session.clone();
+        session.request_cancel();
+        ui.runtime.spawn(async move {
+            session.close().await;
+        });
+    }
+    true
 }
 
 fn refresh_profiles(ui: &Rc<Ui>) {
@@ -2597,7 +2726,7 @@ fn run_sql_tab_with_text(ui: &Rc<Ui>, id: &str, snapshot: Option<String>) {
     run_sql_tab_policy(ui, id, snapshot, false, SqlRunMode::Normal);
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SqlRunMode {
     Normal,
     Write,
@@ -2632,39 +2761,32 @@ fn run_sql_tab_policy(
     else {
         return;
     };
-    let Some((_pool, sql)) = ui
-        .sessions
+    let Some(editor_text) = ui
+        .sql_tabs
         .borrow()
-        .get(&session_key)
-        .map(|(_, pool)| pool.clone())
-        .zip(
-            ui.sql_tabs
-                .borrow()
-                .get(id)
-                .map(|tab| sql_editor_text(&tab.buffer)),
-        )
+        .get(id)
+        .map(|tab| sql_editor_text(&tab.buffer))
     else {
         return;
     };
-    let sql = snapshot.unwrap_or(sql);
+    let sql = snapshot.unwrap_or_else(|| editor_text.clone());
     if sql.trim().is_empty() {
         return;
     }
     let Some((profile, _)) = ui.sessions.borrow().get(&session_key).cloned() else {
         return;
     };
-    let Some((session, state, idle, dialect)) = ui.sql_tabs.borrow().get(id).map(|t| {
+    let Some((session, state, idle)) = ui.sql_tabs.borrow().get(id).map(|tab| {
         (
-            t.session.clone(),
-            t.transaction_state,
-            t.run_button.is_sensitive(),
-            t.risk_dialect,
+            tab.session.clone(),
+            tab.transaction_state,
+            tab.run_button.is_sensitive(),
         )
     }) else {
         return;
     };
     let explain = mode == SqlRunMode::Explain;
-    if explain && !idle {
+    if !idle {
         return;
     }
     let plan = if explain {
@@ -2683,18 +2805,22 @@ fn run_sql_tab_policy(
             || (mode == SqlRunMode::Write
                 && matches!(profile.environment, EnvironmentTag::Prod)
                 && !profile.read_only));
-    if block_if_broken(
-        ui,
-        &session_key,
-        (!explain).then(|| RetryAction::Sql {
-            tab_id: id.to_owned(),
-            dialect,
-            needed_approval: needs_approval,
-            in_transaction: state.pending,
-        }),
-    ) {
+    if ui.broken_sessions.borrow().contains(&session_key) {
+        if recover_before_action(
+            ui,
+            &session_key,
+            AfterReconnect::Sql {
+                tab_id: id.to_owned(),
+                session_id: session.identity(),
+                editor_text,
+                sql,
+                mode,
+            },
+        ) {
+            return;
+        }
+        block_if_broken(ui, &session_key, None);
         if let Some(tab) = ui.sql_tabs.borrow_mut().get_mut(id) {
-            tab.executed_sql = (!explain).then_some(sql);
             tab.status
                 .set_text("Соединение потеряно. Переподключитесь.");
         }
@@ -3924,18 +4050,35 @@ fn close_session(ui: &Rc<Ui>, session_key: &str) {
     ui.session_tabs.set_visible(ui.session_tabs.n_pages() > 0);
     ui.sessions.borrow_mut().remove(session_key);
     ui.broken_sessions.borrow_mut().remove(session_key);
+    let was_recovering = ui
+        .reconnect_actions
+        .borrow_mut()
+        .remove(session_key)
+        .is_some();
     ui.server_icons.borrow_mut().remove(session_key);
     catalog_tree::forget(ui, session_key);
-    if let Some(profile_id) = profile_id
+    if let Some(profile_id) = profile_id.as_ref()
         && !ui
             .sessions
             .borrow()
             .values()
-            .any(|(profile, _)| profile.id == profile_id)
+            .any(|(profile, _)| &profile.id == profile_id)
     {
-        ui.profile_status.borrow_mut().remove(&profile_id);
-        ui.pending_retry.borrow_mut().remove(&profile_id);
+        ui.profile_status.borrow_mut().remove(profile_id);
+        ui.pending_retry.borrow_mut().remove(profile_id);
         if ui.banner_profile.borrow().as_deref() == Some(profile_id.as_str()) {
+            ui.connection_banner.set_revealed(false);
+        }
+    }
+    let banner_is_current = ui.banner_profile.borrow().as_ref() == profile_id.as_ref();
+    if was_recovering
+        && banner_is_current
+        && let Some(profile_id) = profile_id.as_deref()
+        && !profile_recovering(ui, profile_id)
+    {
+        if profile_has_broken_session(ui, profile_id) {
+            show_connection_banner(ui, profile_id);
+        } else {
             ui.connection_banner.set_revealed(false);
         }
     }
@@ -6271,28 +6414,19 @@ fn profile_has_broken_session(ui: &Ui, profile_id: &str) -> bool {
         .any(|key| broken.contains(key))
 }
 
-/// Marks the lost database session (and its tabs); the whole profile when its main pool fell.
-fn mark_connection_lost(ui: &Rc<Ui>, session_key: &str) {
-    let Some(profile_id) = session_profile_id(ui, session_key) else {
+/// Marks the lost pool and its tabs. Other databases have independent pools.
+fn mark_connection_lost(ui: &Rc<Ui>, session_key: &str, source: &DbPool) {
+    let Some((profile, pool)) = ui.sessions.borrow().get(session_key).cloned() else {
         return;
     };
-    // Late errors of the replaced pool must not break the fresh one.
-    if ui.reconnecting.borrow().contains(&profile_id)
-        || ui
-            .recovered_at
-            .borrow()
-            .get(&profile_id)
-            .is_some_and(|at| at.elapsed() < Duration::from_secs(3))
-    {
+    if !source.same_pool(&pool) {
         return;
     }
+    let profile_id = profile.id;
     let main_lost = main_session_key(ui, &profile_id).as_deref() == Some(session_key);
-    let keys = if main_lost {
-        profile_session_keys(ui, &profile_id)
-    } else {
-        vec![session_key.to_owned()]
-    };
-    ui.broken_sessions.borrow_mut().extend(keys);
+    ui.broken_sessions
+        .borrow_mut()
+        .insert(session_key.to_owned());
     if main_lost {
         ui.profile_status
             .borrow_mut()
@@ -6311,14 +6445,14 @@ fn refresh_tree_if_visible(ui: &Rc<Ui>) {
 }
 
 fn show_connection_banner(ui: &Rc<Ui>, profile_id: &str) {
+    if ui.reconnecting.borrow().contains(profile_id) || profile_recovering(ui, profile_id) {
+        return;
+    }
     let banner = &ui.connection_banner;
     let same = banner.is_revealed()
         && banner.button_label().as_deref() == Some("Переподключиться")
         && ui.banner_profile.borrow().as_deref() == Some(profile_id);
     *ui.banner_profile.borrow_mut() = Some(profile_id.to_owned());
-    if ui.reconnecting.borrow().contains(profile_id) {
-        return;
-    }
     if !same {
         banner.set_title("Соединение потеряно");
         banner.set_button_label(Some("Переподключиться"));
@@ -6413,12 +6547,125 @@ fn set_tab_broken_icon(ui: &Ui, key: &str, broken: bool) {
 }
 
 fn reconnect_profile(ui: &Rc<Ui>, profile_id: &str) {
-    if ui.reconnecting.borrow().contains(profile_id) {
+    if ui.reconnecting.borrow().contains(profile_id) || profile_recovering(ui, profile_id) {
         return;
     }
     let owner = ui.clone();
     let profile_id = profile_id.to_owned();
     ensure_vault_unlocked(ui, move || start_reconnect(&owner, &profile_id));
+}
+
+fn profile_recovering(ui: &Ui, profile_id: &str) -> bool {
+    let actions = ui.reconnect_actions.borrow();
+    profile_session_keys(ui, profile_id)
+        .iter()
+        .any(|key| actions.contains_key(key))
+}
+
+fn can_replace_idle_session(ui: &Ui, session_key: &str) -> bool {
+    !ui.sql_tabs.borrow().values().any(|tab| {
+        tab.session_key == session_key
+            && (!tab.run_button.is_sensitive()
+                || tab.transaction_state.manual
+                || tab.transaction_state.pending
+                || tab.session.has_pending_transaction())
+    })
+}
+
+fn recover_before_action(ui: &Rc<Ui>, session_key: &str, action: AfterReconnect) -> bool {
+    let Some((profile, previous)) = ui.sessions.borrow().get(session_key).cloned() else {
+        return false;
+    };
+    if !can_replace_idle_session(ui, session_key) {
+        return false;
+    }
+    let profile_id = profile.id;
+    if ui.reconnecting.borrow().contains(&profile_id) {
+        ui.status
+            .set_text("Дождитесь переподключения и повторите действие");
+        return false;
+    }
+    let mut pending = ui.reconnect_actions.borrow_mut();
+    let actions = pending.entry(session_key.to_owned()).or_default();
+    let already_recovering = !actions.is_empty();
+    let id = action.retry_id();
+    actions.retain(|queued| queued.retry_id() != id);
+    actions.push(action);
+    drop(pending);
+    *ui.banner_profile.borrow_mut() = Some(profile_id.clone());
+    ui.connection_banner.set_title("Переподключаюсь…");
+    ui.connection_banner.set_button_label(None);
+    ui.connection_banner.set_revealed(true);
+    if already_recovering {
+        return true;
+    }
+    let sender = ui.sender.clone();
+    let session_key = session_key.to_owned();
+    let guard = ui.activity.start();
+    ui.runtime.spawn(async move {
+        let _guard = guard;
+        let result = previous.reopen().await;
+        let _ = sender.send(Event::SessionReconnected {
+            profile_id,
+            session_key,
+            previous,
+            result,
+        });
+    });
+    true
+}
+
+fn session_reconnect_finished(
+    ui: &Rc<Ui>,
+    profile_id: &str,
+    session_key: String,
+    previous: DbPool,
+    result: Result<DbPool, String>,
+) {
+    if !ui
+        .sessions
+        .borrow()
+        .get(&session_key)
+        .is_some_and(|(_, current)| previous.same_pool(current))
+    {
+        return;
+    }
+    let actions = ui
+        .reconnect_actions
+        .borrow_mut()
+        .remove(&session_key)
+        .unwrap_or_default();
+    let pool = match result {
+        Ok(pool) if can_replace_idle_session(ui, &session_key) => pool,
+        Ok(_) => {
+            show_connection_banner(ui, profile_id);
+            return;
+        }
+        Err(error) => {
+            reconnect_failed(ui, profile_id, &error);
+            return;
+        }
+    };
+    let actions: Vec<_> = actions
+        .into_iter()
+        .filter(|action| action.still_requested(ui))
+        .collect();
+    if let Some(pending) = ui.pending_retry.borrow_mut().get_mut(profile_id) {
+        pending.retain(|retry| !actions.iter().any(|action| action.retry_id() == retry.id()));
+    }
+    reconnect_finished(ui, profile_id, Ok(vec![(session_key, pool)]));
+    for action in actions {
+        action.run(ui);
+    }
+}
+
+fn table_uses_pool(ui: &Ui, key: &str, pool: &DbPool) -> bool {
+    ui.table_profiles.borrow().get(key).is_some_and(|profile| {
+        ui.sessions
+            .borrow()
+            .get(&profile_session_key(profile))
+            .is_some_and(|(_, current)| pool.same_pool(current))
+    })
 }
 
 /// Same password sources as a normal connect; never captured by a widget closure.
@@ -6443,24 +6690,31 @@ fn reconnect_password(ui: &Ui, profile: &ConnectionProfile) -> Result<String, St
 
 fn reconnect_failed(ui: &Rc<Ui>, profile_id: &str, error: &str) {
     ui.reconnecting.borrow_mut().remove(profile_id);
+    ui.status.set_text(error);
+    if profile_recovering(ui, profile_id) {
+        return;
+    }
     *ui.banner_profile.borrow_mut() = Some(profile_id.to_owned());
     ui.connection_banner
         .set_title(&format!("Не удалось переподключиться: {error}"));
     ui.connection_banner
         .set_button_label(Some("Переподключиться"));
     ui.connection_banner.set_revealed(true);
-    ui.status.set_text(error);
 }
 
 fn start_reconnect(ui: &Rc<Ui>, profile_id: &str) {
-    if !ui.reconnecting.borrow_mut().insert(profile_id.to_owned()) {
+    if profile_recovering(ui, profile_id)
+        || !ui.reconnecting.borrow_mut().insert(profile_id.to_owned())
+    {
         return;
     }
     let targets: Vec<(String, ConnectionProfile)> = ui
         .sessions
         .borrow()
         .iter()
-        .filter(|(_, (profile, _))| profile.id == profile_id)
+        .filter(|(key, (profile, _))| {
+            profile.id == profile_id && ui.broken_sessions.borrow().contains(*key)
+        })
         .map(|(key, (profile, _))| (key.clone(), profile.clone()))
         .collect();
     let Some(first) = targets.first().map(|(_, profile)| profile.clone()) else {
@@ -6560,15 +6814,15 @@ fn reconnect_finished(
         ui.profile_status.borrow().get(profile_id),
         Some(ProfileStatus::Broken)
     );
-    if was_broken {
+    if was_broken
+        && !main_session_key(ui, profile_id)
+            .is_some_and(|key| ui.broken_sessions.borrow().contains(&key))
+    {
         ui.profile_status
             .borrow_mut()
             .insert(profile_id.to_owned(), ProfileStatus::Connected);
         refresh_profiles(ui);
     }
-    ui.recovered_at
-        .borrow_mut()
-        .insert(profile_id.to_owned(), std::time::Instant::now());
     sync_broken_tab_icons(ui);
     refresh_tree_if_visible(ui);
     ui.status.set_text("Соединение восстановлено");
@@ -6577,7 +6831,15 @@ fn reconnect_finished(
         .borrow()
         .get(profile_id)
         .is_some_and(|actions| !actions.is_empty());
-    if has_retry {
+    if ui.banner_profile.borrow().as_deref() != Some(profile_id) {
+        return;
+    }
+    if profile_recovering(ui, profile_id) {
+        return;
+    }
+    if profile_has_broken_session(ui, profile_id) {
+        show_connection_banner(ui, profile_id);
+    } else if has_retry {
         ui.connection_banner.set_title("Соединение восстановлено");
         ui.connection_banner.set_button_label(Some("Повторить"));
         ui.connection_banner.set_revealed(true);
@@ -6750,7 +7012,7 @@ async fn report_lost<T>(
     if let Err(error) = &result
         && pool.is_connection_lost(error).await
     {
-        let _ = sender.send(Event::ConnectionLost(session_key.to_owned()));
+        let _ = sender.send(Event::ConnectionLost(session_key.to_owned(), pool.clone()));
     }
     result.map_err(String::from)
 }
@@ -6788,8 +7050,14 @@ fn set_table_spinner(ui: &Ui, table_key: &str, visible: bool) {
 
 fn handle_event(ui: &Rc<Ui>, event: Event) {
     match event {
-        Event::ConnectionLost(key) => mark_connection_lost(ui, &key),
+        Event::ConnectionLost(key, pool) => mark_connection_lost(ui, &key, &pool),
         Event::Reconnected(profile_id, result) => reconnect_finished(ui, &profile_id, result),
+        Event::SessionReconnected {
+            profile_id,
+            session_key,
+            previous,
+            result,
+        } => session_reconnect_finished(ui, &profile_id, session_key, previous, result),
         Event::NamespaceChoices(key, revision, result) => {
             namespace_ui::loaded(ui, &key, revision, result)
         }
@@ -7030,7 +7298,7 @@ fn handle_event(ui: &Rc<Ui>, event: Event) {
                 }
             }
         }
-        Event::TableLoaded(tab_key, request_id, saved_view, mut result) => {
+        Event::TableLoaded(tab_key, request_id, source, saved_view, mut result) => {
             if ui.table_requests.borrow().get(&tab_key) != Some(&request_id) {
                 return;
             }
@@ -7040,11 +7308,18 @@ fn handle_event(ui: &Rc<Ui>, event: Event) {
                 .borrow()
                 .get(&tab_key)
                 .and_then(|state| state.load_started.take());
+            if !table_uses_pool(ui, &tab_key, &source) {
+                if let Some(grid) = ui.tabulator_grids.borrow().get(&tab_key) {
+                    grid.set_locked(false);
+                    grid.reset_page_request();
+                }
+                return;
+            }
             if result.is_ok()
-                && let Some((layout, pool)) = saved_view
+                && let Some(layout) = saved_view
             {
                 result = result.and_then(|data| {
-                    saved_table_views::commit_loaded(ui, &tab_key, layout, &pool, &data.columns)?;
+                    saved_table_views::commit_loaded(ui, &tab_key, layout, &source, &data.columns)?;
                     Ok(data)
                 });
             }
@@ -7179,12 +7454,18 @@ fn handle_event(ui: &Rc<Ui>, event: Event) {
                 }
             }
         }
-        Event::TablePageLoaded(table_key, request_id, offset, result) => {
+        Event::TablePageLoaded(table_key, request_id, source, offset, result) => {
             if ui.table_requests.borrow().get(&table_key) != Some(&request_id) {
                 return;
             }
             ui.table_more_loading.borrow_mut().remove(&table_key);
             set_table_spinner(ui, &table_key, false);
+            if !table_uses_pool(ui, &table_key, &source) {
+                if let Some(grid) = ui.tabulator_grids.borrow().get(&table_key) {
+                    grid.reset_page_request();
+                }
+                return;
+            }
             let mut next = match result {
                 Ok(next) => next,
                 Err(error) => {
@@ -7256,7 +7537,7 @@ fn handle_event(ui: &Rc<Ui>, event: Event) {
                         &state,
                         Some(&format!("Сохранено изменений: {count}")),
                     );
-                    reload_table_view(ui, &table_key);
+                    reload_table_view_with_recovery(ui, &table_key, false);
                 }
                 Err(error) => {
                     update_table_edit_controls(
@@ -7279,7 +7560,7 @@ fn handle_event(ui: &Rc<Ui>, event: Event) {
                 Ok(count) => {
                     ui.status
                         .set_text(&format!("{action}: затронуто строк: {count}"));
-                    reload_table_view(ui, &table_key);
+                    reload_table_view_with_recovery(ui, &table_key, false);
                 }
                 Err(error) => {
                     ui.status.set_text(&format!("{action}: {error}"));
@@ -7497,7 +7778,7 @@ fn handle_event(ui: &Rc<Ui>, event: Event) {
                         object.name
                     );
                     if ui.table_data.borrow().contains_key(&key) {
-                        reload_table_view(ui, &key);
+                        reload_table_view_with_recovery(ui, &key, false);
                     }
                     ui.status.set_text(&format!(
                         "CSV: добавлено {rows} строк в {}.{}.{}",
@@ -7529,7 +7810,7 @@ fn handle_event(ui: &Rc<Ui>, event: Event) {
                         .map(|(key, _)| key.clone())
                         .collect::<Vec<_>>();
                     for key in keys {
-                        reload_table_view(ui, &key);
+                        reload_table_view_with_recovery(ui, &key, false);
                     }
                     ui.status
                         .set_text(&format!("Импорт завершён: {}", profile.database));
@@ -8176,7 +8457,9 @@ fn handle_tabulator_message(ui: &Rc<Ui>, table_key: &str, message: &str) {
                     .await;
                 drop(current);
                 let result = report_lost(&pool, &sender, &session_key, result).await;
-                let _ = sender.send(Event::TablePageLoaded(key, request_id, offset, result));
+                let _ = sender.send(Event::TablePageLoaded(
+                    key, request_id, pool, offset, result,
+                ));
             });
         }
         Some("sort") => {
@@ -8541,6 +8824,7 @@ fn open_table(ui: &Rc<Ui>, object: DbObject, open_in_new_tab: bool) {
         let _ = sender.send(Event::TableLoaded(
             tab_key,
             request_id_for_event,
+            pool,
             None,
             result,
         ));
@@ -10086,21 +10370,36 @@ fn finish_inline_column_edit(ui: &Rc<Ui>, table_key: &str) {
 }
 
 fn reload_table_view(ui: &Rc<Ui>, table_key: &str) {
+    reload_table_view_with_recovery(ui, table_key, true);
+}
+
+fn reload_table_view_with_recovery(ui: &Rc<Ui>, table_key: &str, recover: bool) {
     if let Some(id) = table_key.strip_prefix("sql::") {
-        let snapshot = ui
+        let tab = ui
             .sql_tabs
             .borrow()
             .get(id)
-            .and_then(|tab| tab.executed_sql.clone());
-        if let Some(snapshot) = snapshot {
+            .and_then(|tab| Some((tab.session_key.clone(), tab.executed_sql.clone()?)));
+        if let Some((session_key, snapshot)) = tab
+            && (recover || !block_if_broken(ui, &session_key, None))
+        {
             run_sql_tab_with_text(ui, id, Some(snapshot));
         }
         return;
     }
-    load_table_view(ui, table_key, None);
+    load_table_view_with_recovery(ui, table_key, None, recover);
 }
 
 fn load_table_view(ui: &Rc<Ui>, table_key: &str, saved_view: Option<SavedViewLayout>) -> bool {
+    load_table_view_with_recovery(ui, table_key, saved_view, true)
+}
+
+fn load_table_view_with_recovery(
+    ui: &Rc<Ui>,
+    table_key: &str,
+    saved_view: Option<SavedViewLayout>,
+    recover: bool,
+) -> bool {
     if let Some(state) = ui.table_edit_states.borrow().get(table_key)
         && (state.saving.get()
             || state.grid_editing.get()
@@ -10118,11 +10417,25 @@ fn load_table_view(ui: &Rc<Ui>, table_key: &str, saved_view: Option<SavedViewLay
         return false;
     };
     let session_key = profile_session_key(&profile);
-    if block_if_broken(
-        ui,
-        &session_key,
-        Some(RetryAction::LoadTable(table_key.to_owned())),
-    ) {
+    if ui.broken_sessions.borrow().contains(&session_key) {
+        let request_id = ui.table_requests.borrow().get(table_key).cloned();
+        if !recover
+            || !recover_before_action(
+                ui,
+                &session_key,
+                AfterReconnect::LoadTable {
+                    key: table_key.to_owned(),
+                    request_id,
+                    saved_view,
+                },
+            )
+        {
+            block_if_broken(
+                ui,
+                &session_key,
+                Some(RetryAction::LoadTable(table_key.to_owned())),
+            );
+        }
         return false;
     }
     let pool = ui
@@ -10171,9 +10484,8 @@ fn load_table_view(ui: &Rc<Ui>, table_key: &str, saved_view: Option<SavedViewLay
             )
             .await;
         let result = report_lost(&pool, &sender, &session_key, result).await;
-        let saved_view = saved_view.map(|layout| (layout, pool));
         let _ = sender.send(Event::TableLoaded(
-            table_key, request_id, saved_view, result,
+            table_key, request_id, pool, saved_view, result,
         ));
     });
     true
