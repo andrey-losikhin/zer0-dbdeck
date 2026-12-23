@@ -243,6 +243,9 @@ fn sql_batch_markdown_ui() {
     grid_app_tests::layout_snapshot(&ui.window, "target/sql-batch-toolbar.png");
     let root = std::env::temp_dir().join(format!("dbdeck-batch-ui-{}", Uuid::new_v4()));
     fs::create_dir(&root).unwrap();
+    // Changing the folder of a mapped chooser cancels GTK's path bar loading, which logs a critical.
+    *ui.sql_queries_directory.borrow_mut() = Some(root.clone());
+    let root = root.join("dbdeck_test");
     execute.emit_clicked();
     let chooser = gtk::Window::list_toplevels()
         .into_iter()
@@ -250,9 +253,6 @@ fn sql_batch_markdown_ui() {
         .find(|w| w.title().as_deref() == Some("Сохранить результаты SQL в Markdown"))
         .unwrap();
     until(|| chooser.is_mapped());
-    chooser
-        .set_current_folder(Some(&gtk::gio::File::for_path(&root)))
-        .unwrap();
     until(|| chooser.current_folder().and_then(|f| f.path()).as_deref() == Some(root.as_path()));
     chooser.set_current_name("report");
     until(|| {
@@ -287,9 +287,6 @@ fn sql_batch_markdown_ui() {
         })
         .unwrap();
     until(|| chooser.is_mapped());
-    chooser
-        .set_current_folder(Some(&gtk::gio::File::for_path(&root)))
-        .unwrap();
     until(|| chooser.current_folder().and_then(|f| f.path()).as_deref() == Some(root.as_path()));
     chooser.set_current_name("report");
     until(|| {
