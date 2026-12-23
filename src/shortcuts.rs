@@ -1,12 +1,22 @@
 use super::*;
 
 const COMMANDS: &[(&str, &str)] = &[
+    (
+        "<Control>p",
+        "Быстрый переход: вкладки, подключения, таблицы",
+    ),
     ("<Control><Shift>p", "Палитра команд"),
     ("<Control><Shift>n", "Новое подключение"),
     ("<Control>t", "Новая SQL-вкладка"),
     ("<Control>w", "Закрыть текущую вкладку"),
-    ("<Control>Tab", "Следующая вкладка"),
-    ("<Control><Shift>Tab", "Предыдущая вкладка"),
+    (
+        "<Control>Tab",
+        "Следующая вкладка по давности использования",
+    ),
+    (
+        "<Control><Shift>Tab",
+        "Предыдущая вкладка по давности использования",
+    ),
     ("<Control><Alt>Page_Down", "Следующее подключение"),
     ("<Control><Alt>Page_Up", "Предыдущее подключение"),
     ("<Control>b", "Свернуть / раскрыть боковую панель"),
@@ -112,7 +122,11 @@ fn normalized(key: gtk::gdk::Key) -> gtk::gdk::Key {
     gtk::gdk::Key::from_name(latin.to_string()).unwrap_or(key)
 }
 
-fn matches(accelerator: &str, key: gtk::gdk::Key, state: gtk::gdk::ModifierType) -> bool {
+pub(super) fn matches(
+    accelerator: &str,
+    key: gtk::gdk::Key,
+    state: gtk::gdk::ModifierType,
+) -> bool {
     let Some((expected, modifiers)) = gtk::accelerator_parse(accelerator) else {
         return false;
     };
@@ -343,9 +357,7 @@ fn palette_commands(
                 "<Control><Shift>p" | "<Alt>d" => return None,
                 "<Control>t" | "<Alt>2" | "<Control><Shift>l" if !connected => return None,
                 "<Control>w" if active.is_none() => return None,
-                "<Control>Tab" | "<Control><Shift>Tab"
-                    if notebook(ui).is_none_or(|tabs| tabs.n_pages() < 2) =>
-                {
+                "<Control>Tab" | "<Control><Shift>Tab" if !quick_switcher::has_other_tabs(ui) => {
                     return None;
                 }
                 "<Control><Alt>Page_Down" | "<Control><Alt>Page_Up"
@@ -637,7 +649,23 @@ pub(super) fn install(ui: &Rc<Ui>) {
             gtk::glib::Propagation::Proceed
         }
     });
+    let weak = Rc::downgrade(ui);
+    keys.connect_key_released(move |_, key, _, _| {
+        if matches!(key, gtk::gdk::Key::Control_L | gtk::gdk::Key::Control_R)
+            && let Some(ui) = weak.upgrade()
+        {
+            quick_switcher::finish_cycle(&ui);
+        }
+    });
     ui.window.add_controller(keys);
+    let weak = Rc::downgrade(ui);
+    ui.window.connect_is_active_notify(move |window| {
+        if !window.is_active()
+            && let Some(ui) = weak.upgrade()
+        {
+            quick_switcher::finish_cycle(&ui);
+        }
+    });
     // Bubble: a dropdown/menu or inline editor gets Escape first.
     let keys = gtk::EventControllerKey::new();
     let weak = Rc::downgrade(ui);
@@ -671,6 +699,18 @@ fn dispatch_with_focus(
     state: gtk::gdk::ModifierType,
     result_focus: Option<bool>,
 ) -> bool {
+    if matches("<Control>Tab", key, state) || matches("<Control><Shift>Tab", key, state) {
+        quick_switcher::cycle(ui, state.contains(gtk::gdk::ModifierType::SHIFT_MASK));
+        // The command palette passes the focus: no Ctrl release will follow.
+        if result_focus.is_some() {
+            quick_switcher::finish_cycle(ui);
+        }
+        return true;
+    }
+    // Shift only reverses an open Ctrl+Tab cycle; any other key ends it.
+    if !matches!(key, gtk::gdk::Key::Shift_L | gtk::gdk::Key::Shift_R) {
+        quick_switcher::finish_cycle(ui);
+    }
     if matches("<Control><Shift>Return", key, state) {
         if let Some(id) = active_key(ui).filter(|id| ui.sql_tabs.borrow().contains_key(id)) {
             run_sql_tab_policy(ui, &id, None, false, SqlRunMode::Write);
@@ -719,6 +759,10 @@ fn dispatch_with_focus(
     }
     if is("<Control><Shift>question") || is("<Control><Shift>slash") {
         help(ui);
+        return true;
+    }
+    if is("<Control>p") {
+        quick_switcher::show(ui);
         return true;
     }
     if is("<Control><Shift>p") {
@@ -779,16 +823,12 @@ fn dispatch_with_focus(
         }
         return true;
     }
-    if is("<Control>Tab")
-        || is("<Control><Shift>Tab")
-        || is("<Control>Page_Down")
-        || is("<Control>Page_Up")
-    {
+    if is("<Control>Page_Down") || is("<Control>Page_Up") {
         if let Some(tabs) = notebook(ui)
             && let Some(current) = tabs.current_page()
         {
             let count = tabs.n_pages();
-            let backwards = is("<Control><Shift>Tab") || is("<Control>Page_Up");
+            let backwards = is("<Control>Page_Up");
             tabs.set_current_page(Some(
                 (current + if backwards { count - 1 } else { 1 }) % count,
             ));
@@ -981,6 +1021,7 @@ mod tests {
             ("Cyrillic_yeru", "s"),
             ("Cyrillic_de", "l"),
             ("Cyrillic_be", "comma"),
+            ("Cyrillic_ze", "p"),
         ] {
             assert_eq!(
                 normalized(gtk::gdk::Key::from_name(russian).unwrap()),

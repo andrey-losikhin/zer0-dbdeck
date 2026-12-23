@@ -19,6 +19,8 @@ Notable user-facing changes are recorded here. The project uses
   plans for PostgreSQL, MySQL and MariaDB.
 - Related rows by foreign key, table structure comparison and Markdown reports.
 - SSH, SOCKS5 and HTTP CONNECT routes for PostgreSQL and MySQL/MariaDB profiles.
+- Quick switcher (`Ctrl+P`) for open tabs, connections, and the databases and
+  tables loaded since start. Enter in the connection search opens the first result.
 
 ### Changed
 
@@ -27,6 +29,8 @@ Notable user-facing changes are recorded here. The project uses
 - Expanded cell previews and previews of pending table edits. Table browsing
   uses cursor pagination for supported primary-key orders.
 - Table CSV exports use distinct suggested filenames for shown rows and all rows.
+- `Ctrl+Tab` and `Ctrl+Shift+Tab` switch tabs of all connections in recently used
+  order. `Ctrl+PageUp` and `Ctrl+PageDown` still follow the tab order in a group.
 
 ### Fixed
 

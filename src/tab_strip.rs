@@ -100,6 +100,7 @@ pub(super) fn refresh(ui: &Ui) {
 }
 
 fn rebuild(ui: &Rc<Ui>) {
+    quick_switcher::sync(ui);
     let strip = &ui.tab_strip;
     while let Some(child) = strip.row.first_child() {
         strip.row.remove(&child);
@@ -133,7 +134,25 @@ fn rebuild(ui: &Rc<Ui>) {
     }
 }
 
-fn collect(ui: &Rc<Ui>) -> Vec<Item> {
+/// Open tabs of every group in strip order, and the one on screen.
+pub(super) fn tabs(ui: &Ui) -> (Vec<quick_switcher::TabId>, Option<quick_switcher::TabId>) {
+    let mut tabs = Vec::new();
+    let mut active = None;
+    for item in collect(ui) {
+        let Some(key) = item.key else { continue };
+        let tab = quick_switcher::TabId {
+            group: item.group,
+            key,
+        };
+        if item.active && workspace_ui::is_active(ui, &tab.group) {
+            active = Some(tab.clone());
+        }
+        tabs.push(tab);
+    }
+    (tabs, active)
+}
+
+fn collect(ui: &Ui) -> Vec<Item> {
     let current = ui.session_tabs.current_page();
     let mut items = Vec::new();
     for index in 0..ui.session_tabs.n_pages() {
@@ -366,7 +385,7 @@ fn group_keys(ui: &Ui, group: &str) -> Vec<String> {
 
 // Batch operations never open a stack of discard dialogs or discard edits.
 // Individual close functions remain responsible for SQL draft persistence.
-fn protected(ui: &Ui, key: &str) -> bool {
+pub(super) fn protected(ui: &Ui, key: &str) -> bool {
     if ui.table_edit_states.borrow().get(key).is_some_and(|state| {
         state.saving.get()
             || state.grid_editing.get()
@@ -518,14 +537,17 @@ fn install_menu(ui: &Rc<Ui>, anchor: &gtk::Button, group: &str, key: &str) {
 
 /// Group first (runs select_session), then the page, so the notebook handler
 /// applies the usual per-table side effects.
-fn activate(ui: &Rc<Ui>, group: &str, key: Option<&str>) {
+pub(super) fn activate(ui: &Rc<Ui>, group: &str, key: Option<&str>) {
     if ui.tab_switching.get() {
         return;
     }
-    if let Some(index) = session_page_index(ui, group)
-        && ui.session_tabs.current_page() != Some(index)
-    {
-        ui.session_tabs.set_current_page(Some(index));
+    if let Some(index) = session_page_index(ui, group) {
+        if ui.session_tabs.current_page() != Some(index) {
+            ui.session_tabs.set_current_page(Some(index));
+        } else if !workspace_ui::is_active(ui, group) {
+            // A connection without an opened group is on screen.
+            workspace_ui::select(ui, group);
+        }
     }
     let Some(key) = key else { return };
     let notebook = ui.session_table_tabs.borrow().get(group).cloned();

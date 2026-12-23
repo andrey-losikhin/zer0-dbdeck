@@ -112,6 +112,8 @@ the executable is not a standalone static binary.
 | Shortcut | Action |
 | --- | --- |
 | `Ctrl+,` | Settings |
+| `Ctrl+P` | Go to an open tab, connection, database or table; `Ctrl+Enter` opens a new tab |
+| `Ctrl+Tab` / `Ctrl+Shift+Tab` | Switch tabs of all connections in recently used order |
 | `Ctrl+Shift+P` | Command palette |
 | `Ctrl+Shift+?` | Searchable shortcut reference |
 | `Ctrl+Enter` | Run selected SQL, otherwise the whole editor |

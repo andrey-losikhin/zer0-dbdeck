@@ -18,6 +18,7 @@ mod dialogs;
 mod icons;
 mod loading_bar;
 mod markdown_export;
+mod mru;
 mod namespace_ui;
 mod native_backup;
 mod noctalia;
@@ -25,6 +26,7 @@ mod object_search;
 mod output_file;
 mod preferences_ui;
 mod production_ui;
+mod quick_switcher;
 mod saved_table_views;
 mod secret_store;
 mod settings;
@@ -297,6 +299,7 @@ struct Ui {
     active_details: gtk::Label,
     session_tabs: gtk::Notebook,
     tab_strip: tab_strip::TabStrip,
+    switcher: quick_switcher::State,
     connection_block: tab_strip::ConnectionBlock,
     table_tabs: gtk::Stack,
     session_table_tabs: RefCell<HashMap<String, gtk::Notebook>>,
@@ -892,6 +895,7 @@ fn build_window(app: &adw::Application, runtime: Arc<tokio::runtime::Runtime>) -
         active_details,
         session_tabs,
         tab_strip,
+        switcher: quick_switcher::State::default(),
         connection_block,
         table_tabs,
         session_table_tabs: RefCell::new(HashMap::new()),
@@ -979,6 +983,12 @@ fn build_window(app: &adw::Application, runtime: Arc<tokio::runtime::Runtime>) -
     ui.profile_search.connect_search_changed(move |_| {
         if let Some(ui) = weak.upgrade() {
             refresh_profiles(&ui);
+        }
+    });
+    let weak = Rc::downgrade(&ui);
+    ui.profile_search.connect_activate(move |_| {
+        if let Some(ui) = weak.upgrade() {
+            quick_switcher::activate_first_profile(&ui);
         }
     });
     let weak = Rc::downgrade(&ui);
@@ -1311,30 +1321,14 @@ fn refresh_profiles(ui: &Rc<Ui>) {
         ui.profiles.append(&empty);
         return;
     }
-    let query = ui.profile_search.text().trim().to_lowercase();
-    let matches = |profile: &ConnectionProfile| {
-        query.is_empty()
-            || profile.name.to_lowercase().contains(&query)
-            || profile.host.to_lowercase().contains(&query)
-            || profile.database.to_lowercase().contains(&query)
-    };
+    let query = ui.profile_search.text();
     let mut shown = 0;
-    for environment in [
-        EnvironmentTag::Prod,
-        EnvironmentTag::Stage,
-        EnvironmentTag::Local,
-    ] {
-        let group: Vec<_> = profiles
-            .iter()
-            .filter(|p| p.environment.label() == environment.label() && matches(p))
-            .collect();
-        if group.is_empty() {
-            continue;
-        }
+    for (environment, group) in quick_switcher::filter_profiles(&profiles, &query) {
         shown += group.len();
         let label = environment.label();
         // A search shows every match regardless of collapsed groups.
-        let collapsed = query.is_empty() && ui.collapsed_environments.borrow().contains(label);
+        let collapsed =
+            query.trim().is_empty() && ui.collapsed_environments.borrow().contains(label);
         ui.profiles
             .append(&profile_group_header(ui, label, group.len(), collapsed));
         if !collapsed {
@@ -4057,6 +4051,7 @@ fn close_session(ui: &Rc<Ui>, session_key: &str) {
         .is_some();
     ui.server_icons.borrow_mut().remove(session_key);
     catalog_tree::forget(ui, session_key);
+    quick_switcher::session_closed(ui, session_key);
     if let Some(profile_id) = profile_id.as_ref()
         && !ui
             .sessions
@@ -4396,7 +4391,9 @@ fn select_session(ui: &Rc<Ui>, session_key: &str) {
         set_tables_nav_sensitive(ui, false);
         clear_box(&ui.objects);
         ui.object_search_branches.borrow_mut().clear();
-        show_table_catalog(ui);
+        if !quick_switcher::defer_catalog(ui) {
+            show_table_catalog(ui);
+        }
     }
 }
 
@@ -7224,6 +7221,7 @@ fn handle_event(ui: &Rc<Ui>, event: Event) {
                     let Some(profile) = ui.current_profile.borrow().clone() else {
                         return;
                     };
+                    quick_switcher::databases_loaded(ui, &profile, &databases);
                     catalog_tree::databases_loaded(ui, &profile, databases);
                 }
                 Err(error) => {
@@ -7246,6 +7244,7 @@ fn handle_event(ui: &Rc<Ui>, event: Event) {
                     };
                     let session_key = profile_session_key(&profile);
                     let table_count = catalog.objects.len();
+                    quick_switcher::catalog_loaded(ui, &profile, &catalog);
                     if matches!(profile.kind, DatabaseKind::PostgreSql) {
                         catalog_tree::loaded(ui, &profile, catalog);
                         activate_session_table(ui, &session_key);
