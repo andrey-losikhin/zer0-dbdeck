@@ -1,21 +1,53 @@
 use super::*;
 
-pub(super) fn install(ui: &Rc<Ui>, import_button: &gtk::Button) {
+pub(super) fn install(ui: &Rc<Ui>, import_button: &gtk::Button, forget_old_key: &gtk::Button) {
     update(ui);
     let weak = Rc::downgrade(ui);
     ui.unlock_provider.connect_changed(move |selector| {
         let Some(ui) = weak.upgrade() else { return };
-        let provider = if selector.active_id().as_deref() == Some("system") {
-            secret_store::UnlockProvider::System
-        } else {
-            secret_store::UnlockProvider::Gopass
-        };
-        if provider != secret_store::unlock_provider() {
+        let provider = secret_store::UnlockProvider::from_id(selector.active_id().as_deref());
+        if provider == secret_store::unlock_provider() {
+            return;
+        }
+        if !secret_store::remember_enabled() {
             if let Err(error) = secret_store::set_unlock_provider(provider) {
                 show_error_dialog(&ui, "Менеджер ключа не изменён", &error);
-                update(&ui);
             }
+            // The choice can make the old copy the current one again.
+            update(&ui);
+            return;
         }
+        // The choice is shown only after the key is written and read back.
+        let owner = Rc::downgrade(&ui);
+        gtk::glib::idle_add_local_once(move || {
+            if let Some(ui) = owner.upgrade() {
+                update(&ui);
+                let after = ui.clone();
+                ensure_vault_unlocked(&ui, move || move_key(&after, provider));
+            }
+        });
+    });
+    let weak = Rc::downgrade(ui);
+    forget_old_key.connect_clicked(move |_| {
+        let Some(ui) = weak.upgrade() else { return };
+        let id = ui
+            .store
+            .borrow()
+            .as_ref()
+            .and_then(|s| s.keyring_id().ok())
+            .and_then(|id| secret_store::scoped_key_id(&id, false).ok());
+        let (Some(provider), Some(id)) = (secret_store::previous_provider(), id) else {
+            return;
+        };
+        if ui.keyring_busy.replace(true) {
+            return;
+        }
+        update(&ui);
+        let sender = ui.sender.clone();
+        ui.runtime.spawn_blocking(move || {
+            let result = secret_store::Cli::default().forget_key(&id, provider);
+            let _ = sender.send(Event::OldKeyForgotten(result));
+        });
     });
     let weak = Rc::downgrade(ui);
     ui.remember_unlock_button.connect_clicked(move |_| {
@@ -85,9 +117,11 @@ fn update(ui: &Ui) {
         .set_sensitive(!ui.keyring_busy.get() && !ui.unlock_busy.get());
     ui.unlock_provider
         .set_active_id(Some(secret_store::unlock_provider().id()));
-    ui.unlock_provider.set_sensitive(
-        !secret_store::remember_enabled() && !ui.unlock_busy.get() && !ui.keyring_busy.get(),
-    );
+    let idle = !ui.unlock_busy.get() && !ui.keyring_busy.get();
+    ui.unlock_provider.set_sensitive(idle);
+    ui.old_key_row.set_sensitive(idle);
+    ui.old_key_row
+        .set_visible(secret_store::previous_provider().is_some());
     if let Some(store) = ui.store.borrow().as_ref() {
         let path = store.storage_path().display().to_string();
         ui.storage_path_label.set_text(&path);
@@ -143,8 +177,10 @@ pub(super) fn auto_unlock<F: FnOnce() + 'static>(ui: &Rc<Ui>, after: F) {
     };
     ui.unlock_busy.set(true);
     *ui.after_auto_unlock.borrow_mut() = Some(Box::new(after));
-    ui.status
-        .set_text("Разблокирую через выбранный менеджер ключей…");
+    if secret_store::unlock_provider() != secret_store::UnlockProvider::File {
+        ui.status
+            .set_text("Разблокирую через выбранный менеджер ключей…");
+    }
     let sender = ui.sender.clone();
     ui.unlock_provider.set_sensitive(false);
     let provider = secret_store::unlock_provider();
@@ -165,16 +201,19 @@ pub(super) fn auto_unlock_finished(ui: &Rc<Ui>, result: Result<secret_store::Sec
         Err(error) => Err(error),
     };
     let after = ui.after_auto_unlock.borrow_mut().take();
+    if let Err(error) = &opened {
+        ui.status.set_text(&format!(
+            "Автоматическая разблокировка недоступна: {error}. Введите мастер-пароль"
+        ));
+    }
     if opened.is_ok() {
         unlocked(ui);
-        ui.status
-            .set_text("Хранилище разблокировано менеджером ключей");
+        ui.status.set_text("Хранилище разблокировано");
         if let Some(after) = after {
             after();
         }
     } else {
-        ui.status
-            .set_text("Автоматическая разблокировка недоступна. Введите мастер-пароль");
+        update(ui);
         let exists = ui.store.borrow().as_ref().is_some_and(|s| s.vault_exists());
         show_vault_dialog(ui, exists, move || {
             if let Some(after) = after {
@@ -183,12 +222,8 @@ pub(super) fn auto_unlock_finished(ui: &Rc<Ui>, result: Result<secret_store::Sec
         });
     }
 }
-pub(super) fn remember(ui: &Rc<Ui>) {
-    if ui.keyring_busy.get() {
-        return;
-    }
-    let material = ui
-        .store
+fn key_material(ui: &Ui) -> Result<(String, zeroize::Zeroizing<Vec<u8>>), String> {
+    ui.store
         .borrow()
         .as_ref()
         .ok_or("Хранилище недоступно".to_owned())
@@ -197,7 +232,113 @@ pub(super) fn remember(ui: &Rc<Ui>) {
                 secret_store::scoped_key_id(&s.keyring_id()?, true)?,
                 s.unlock_key()?,
             ))
-        });
+        })
+}
+
+/// Switches the provider: writes the key, reads it back, then changes the setting.
+fn move_key(ui: &Rc<Ui>, provider: secret_store::UnlockProvider) {
+    if ui.keyring_busy.get() {
+        return;
+    }
+    let (id, key) = match key_material(ui) {
+        Ok(material) => material,
+        Err(error) => {
+            show_error_dialog(ui, "Менеджер ключа не изменён", &error);
+            return;
+        }
+    };
+    ui.keyring_busy.set(true);
+    update(ui);
+    let sender = ui.sender.clone();
+    ui.runtime.spawn_blocking(move || {
+        let result = secret_store::Cli::default().copy_key(&id, &key, provider);
+        let _ = sender.send(Event::KeyMoved(provider, result));
+    });
+}
+
+pub(super) fn key_moved(
+    ui: &Rc<Ui>,
+    provider: secret_store::UnlockProvider,
+    result: Result<(), String>,
+) {
+    ui.keyring_busy.set(false);
+    let result = result.and_then(|()| secret_store::finish_provider_switch(provider));
+    update(ui);
+    match result {
+        Ok(()) => ui.status.set_text(&format!(
+            "Ключ хранится в {}. Старую копию можно удалить в настройках",
+            provider.label()
+        )),
+        Err(error) => show_error_dialog(
+            ui,
+            "Менеджер ключа не изменён",
+            &format!("{error}. Прежний способ разблокировки продолжает работать."),
+        ),
+    }
+}
+
+pub(super) fn old_key_forgotten(ui: &Rc<Ui>, result: Result<(), String>) {
+    ui.keyring_busy.set(false);
+    let result = result.and_then(|()| secret_store::clear_previous_provider());
+    update(ui);
+    match result {
+        Ok(()) => ui.status.set_text("Старая копия ключа удалена"),
+        Err(error) => show_error_dialog(ui, "Старая копия ключа не удалена", &error),
+    }
+}
+
+/// Reads the password from gopass once and keeps it in the encrypted storage.
+pub(super) fn detach_gopass(ui: &Rc<Ui>, profile: &ConnectionProfile) {
+    let Some(entry) = profile.gopass_entry.clone() else {
+        return;
+    };
+    let id = profile.id.clone();
+    ui.status.set_text("Читаю пароль из gopass…");
+    let sender = ui.sender.clone();
+    let guard = ui.activity.start();
+    ui.runtime.spawn_blocking(move || {
+        let _guard = guard;
+        let result = secret_store::Cli::default().password(&entry);
+        let _ = sender.send(Event::GopassDetached(id, result));
+    });
+}
+
+pub(super) fn gopass_detached(ui: &Rc<Ui>, id: &str, result: Result<secret_store::Secret, String>) {
+    let result = result.and_then(|secret| {
+        ui.store
+            .borrow_mut()
+            .as_mut()
+            .ok_or("Хранилище недоступно".to_owned())?
+            .detach_gopass(id, secret.text()?)
+    });
+    match result {
+        Ok(()) => {
+            // Open sessions reconnect with the stored password as well.
+            for (profile, _) in ui.sessions.borrow_mut().values_mut() {
+                if profile.id == id {
+                    profile.gopass_entry = None;
+                    profile.password_saved = true;
+                }
+            }
+            if let Some(profile) = ui.current_profile.borrow_mut().as_mut()
+                && profile.id == id
+            {
+                profile.gopass_entry = None;
+                profile.password_saved = true;
+            }
+            refresh_profiles(ui);
+            ui.status
+                .set_text("Пароль сохранён в DBDeck. Запись в gopass не изменена");
+        }
+        Err(error) => show_error_dialog(ui, "Пароль не сохранён в DBDeck", &error),
+    }
+}
+
+pub(super) fn remember(ui: &Rc<Ui>) {
+    if ui.keyring_busy.get() {
+        return;
+    }
+    let material = key_material(ui);
     let (id, key) = match material {
         Ok(m) => m,
         Err(error) => {

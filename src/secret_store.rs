@@ -5,7 +5,10 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, HashSet},
     io::{Read, Write},
-    os::unix::process::CommandExt,
+    os::unix::{
+        fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
+        process::CommandExt,
+    },
     path::PathBuf,
     process::{Command, Stdio},
     thread,
@@ -29,6 +32,8 @@ pub struct Cli {
     gopass: PathBuf,
     keyring: PathBuf,
     timeout: Duration,
+    /// Directory of `UnlockProvider::File` keys; separate from the encrypted storage.
+    key_dir: Option<PathBuf>,
 }
 impl Default for Cli {
     fn default() -> Self {
@@ -36,6 +41,9 @@ impl Default for Cli {
             gopass: "gopass".into(),
             keyring: "secret-tool".into(),
             timeout: Duration::from_secs(60),
+            key_dir: crate::app_instance::AppInstance::current()
+                .project_dirs()
+                .and_then(|dirs| dirs.state_dir().map(|dir| dir.join("unlock"))),
         }
     }
 }
@@ -131,12 +139,17 @@ impl Cli {
                 None,
                 Instant::now() + self.timeout,
             )?,
+            UnlockProvider::File => self.read_key_file(id)?,
         };
         while output.0.last().is_some_and(|c| *c == b'\n' || *c == b'\r') {
             output.0.pop();
         }
         if output.0.len() != 64 || !output.0.iter().all(u8::is_ascii_hexdigit) {
-            return Err("В связке нет корректного ключа этого хранилища".to_owned());
+            return Err(if provider == UnlockProvider::File {
+                "Файл ключа повреждён".to_owned()
+            } else {
+                "В связке нет корректного ключа этого хранилища".to_owned()
+            });
         }
         let key = output
             .0
@@ -185,8 +198,75 @@ impl Cli {
                     Instant::now() + self.timeout,
                 )?;
             }
+            UnlockProvider::File => {
+                let path = self.key_file(id)?;
+                crate::settings::write_secure_file(&path, encoded.as_bytes())?;
+                self.verify_key(id, key, provider)?;
+            }
         }
         Ok(())
+    }
+    fn verify_key(&self, id: &str, key: &[u8], provider: UnlockProvider) -> Result<(), String> {
+        if *self.lookup_key(id, provider)?.0 != key {
+            return Err("Записанный ключ не совпал при проверке".to_owned());
+        }
+        Ok(())
+    }
+    /// Stores the key in another provider and reads it back. The old copy stays.
+    pub fn copy_key(&self, id: &str, key: &[u8], provider: UnlockProvider) -> Result<(), String> {
+        self.remember_key(id, key, provider)?;
+        self.verify_key(id, key, provider)
+    }
+    /// Path of the key file after checking that its directory is private.
+    fn key_file(&self, id: &str) -> Result<PathBuf, String> {
+        validate_key_id(id)?;
+        let dir = self
+            .key_dir
+            .as_ref()
+            .ok_or("Не удалось определить каталог состояния XDG")?;
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)
+            .map_err(|_| format!("Не удалось создать каталог ключа {}", dir.display()))?;
+        let meta = std::fs::symlink_metadata(dir)
+            .map_err(|_| format!("Не удалось проверить каталог ключа {}", dir.display()))?;
+        if !meta.is_dir() {
+            return Err(format!(
+                "Каталог ключа {} - ссылка или файл. Уберите его и включите авторазблокировку заново",
+                dir.display()
+            ));
+        }
+        check_private(&meta, dir, "0700")?;
+        Ok(dir.join(format!("{id}.key")))
+    }
+    fn read_key_file(&self, id: &str) -> Result<Secret, String> {
+        let path = self.key_file(id)?;
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            // NONBLOCK: a FIFO in place of the file must not hang the start.
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
+            .open(&path)
+            .map_err(|error| match error.raw_os_error() {
+                Some(libc::ENOENT) => "Файл ключа не найден".to_owned(),
+                Some(libc::ELOOP) => {
+                    format!("Файл ключа {} - символическая ссылка", path.display())
+                }
+                _ => format!("Не удалось открыть файл ключа {}", path.display()),
+            })?;
+        // Checked on the open descriptor, so the file cannot be swapped in between.
+        let meta = file
+            .metadata()
+            .map_err(|_| "Не удалось проверить файл ключа")?;
+        if !meta.is_file() {
+            return Err(format!("{} - не обычный файл", path.display()));
+        }
+        check_private(&meta, &path, "0600")?;
+        let mut bytes = Zeroizing::new(Vec::with_capacity(128));
+        file.take(128)
+            .read_to_end(&mut bytes)
+            .map_err(|_| "Не удалось прочитать файл ключа")?;
+        Ok(Secret(bytes))
     }
     pub fn forget_key(&self, id: &str, provider: UnlockProvider) -> Result<(), String> {
         validate_key_id(id)?;
@@ -208,6 +288,12 @@ impl Cli {
                     Instant::now() + self.timeout,
                 )?;
             }
+            UnlockProvider::File => match std::fs::remove_file(self.key_file(id)?) {
+                Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                    return Err("Не удалось удалить файл ключа".to_owned());
+                }
+                _ => {}
+            },
         }
         Ok(())
     }
@@ -368,6 +454,27 @@ impl Cli {
     }
 }
 
+fn check_private(
+    meta: &std::fs::Metadata,
+    path: &std::path::Path,
+    mode: &str,
+) -> Result<(), String> {
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    if meta.uid() != unsafe { libc::geteuid() } {
+        return Err(format!(
+            "{} принадлежит другому пользователю",
+            path.display()
+        ));
+    }
+    if meta.mode() & 0o077 != 0 {
+        return Err(format!(
+            "{} доступен другим пользователям. Верните права {mode}",
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
 pub fn validate_entry(entry: &str) -> Result<(), String> {
     if entry.is_empty()
         || entry.len() > 4096
@@ -481,6 +588,20 @@ struct MachinePreferences {
     provider: UnlockProvider,
     #[serde(default)]
     device_id: Option<String>,
+    /// Provider that still holds a copy of the key after a switch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    previous_provider: Option<UnlockProvider>,
+}
+impl MachinePreferences {
+    /// The old copy that may be removed; never the key in use.
+    fn old_copy(&self) -> Option<UnlockProvider> {
+        self.previous_provider
+            .filter(|previous| *previous != self.provider)
+    }
+    fn select(&mut self, provider: UnlockProvider) {
+        self.provider = provider;
+        self.previous_provider = self.old_copy();
+    }
 }
 fn preferences_path() -> Result<PathBuf, String> {
     crate::app_instance::AppInstance::current()
@@ -535,7 +656,26 @@ pub fn set_unlock_provider(provider: UnlockProvider) -> Result<(), String> {
     if p.remember_unlock {
         return Err("Сначала отключите автоматическую разблокировку".to_owned());
     }
-    p.provider = provider;
+    p.select(provider);
+    write_preferences(&p)
+}
+
+pub fn previous_provider() -> Option<UnlockProvider> {
+    preferences().old_copy()
+}
+/// The key is already stored and checked in `target`; the old copy is remembered.
+pub fn finish_provider_switch(target: UnlockProvider) -> Result<(), String> {
+    let mut p = preferences();
+    if p.provider != target {
+        p.previous_provider = Some(p.provider);
+    }
+    p.provider = target;
+    p.remember_unlock = true;
+    write_preferences(&p)
+}
+pub fn clear_previous_provider() -> Result<(), String> {
+    let mut p = preferences();
+    p.previous_provider = None;
     write_preferences(&p)
 }
 
@@ -545,12 +685,29 @@ pub enum UnlockProvider {
     System,
     #[default]
     Gopass,
+    /// A private file on this computer, no prompts.
+    File,
 }
 impl UnlockProvider {
     pub fn id(self) -> &'static str {
         match self {
             Self::System => "system",
             Self::Gopass => "gopass",
+            Self::File => "file",
+        }
+    }
+    pub fn from_id(id: Option<&str>) -> Self {
+        match id {
+            Some("system") => Self::System,
+            Some("file") => Self::File,
+            _ => Self::Gopass,
+        }
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::System => "системной связке ключей",
+            Self::Gopass => "gopass",
+            Self::File => "файле на этом компьютере",
         }
     }
 }
@@ -629,11 +786,12 @@ sys.stdout.write(value+'\n')
             std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
             std::fs::write(root.join("data.json"), "{}").unwrap();
             Self {
-                root,
+                root: root.clone(),
                 cli: Cli {
                     gopass: program.clone(),
                     keyring: program,
                     timeout: Duration::from_secs(2),
+                    key_dir: Some(root.join("state/unlock")),
                 },
             }
         }
@@ -705,6 +863,95 @@ sys.stdout.write(value+'\n')
                 .remember_key("../../bad", &key, UnlockProvider::Gopass)
                 .is_err()
         );
+    }
+    #[test]
+    fn file_key_is_private_and_unsafe_files_are_refused() {
+        use std::os::unix::fs::symlink;
+        let fixture = Fixture::new();
+        let cli = &fixture.cli;
+        let id = "b".repeat(64);
+        let key = [7; 32];
+        let provider = UnlockProvider::File;
+        let lookup = || cli.lookup_key(&id, provider);
+        assert!(lookup().unwrap_err().contains("не найден"));
+        cli.remember_key(&id, &key, provider).unwrap();
+        assert_eq!(&*lookup().unwrap().0, &key);
+        assert!(fixture.calls().is_empty(), "no external program is started");
+
+        let dir = fixture.root.join("state/unlock");
+        let file = dir.join(format!("{id}.key"));
+        let mode = |path: &std::path::Path| path.metadata().unwrap().permissions().mode() & 0o777;
+        assert_eq!((mode(&dir), mode(&file)), (0o700, 0o600));
+        let chmod = |path: &std::path::Path, mode| {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap()
+        };
+        chmod(&file, 0o640);
+        assert!(lookup().unwrap_err().contains("0600"));
+        chmod(&file, 0o600);
+        chmod(&dir, 0o755);
+        assert!(lookup().unwrap_err().contains("0700"));
+        assert!(cli.remember_key(&id, &key, provider).is_err());
+        chmod(&dir, 0o700);
+
+        let moved = fixture.root.join("moved.key");
+        std::fs::rename(&file, &moved).unwrap();
+        symlink(&moved, &file).unwrap();
+        assert!(lookup().unwrap_err().contains("ссылка"));
+        // Writing replaces the link itself and leaves its target alone.
+        cli.remember_key(&id, &[9; 32], provider).unwrap();
+        assert!(!file.symlink_metadata().unwrap().is_symlink());
+        assert_eq!(std::fs::read_to_string(&moved).unwrap(), "07".repeat(32));
+
+        std::fs::write(&file, "broken").unwrap();
+        assert!(lookup().unwrap_err().contains("повреждён"));
+        cli.forget_key(&id, provider).unwrap();
+        cli.forget_key(&id, provider).unwrap();
+        assert!(!file.exists());
+
+        let real = fixture.root.join("real");
+        std::fs::rename(&dir, &real).unwrap();
+        symlink(&real, &dir).unwrap();
+        assert!(cli.remember_key(&id, &key, provider).is_err());
+    }
+    #[test]
+    fn switching_provider_checks_the_new_copy_and_keeps_the_old_one() {
+        let mut fixture = Fixture::new();
+        let id = "c".repeat(64);
+        let key = [5; 32];
+        fixture
+            .cli
+            .remember_key(&id, &key, UnlockProvider::Gopass)
+            .unwrap();
+        fixture
+            .cli
+            .copy_key(&id, &key, UnlockProvider::File)
+            .unwrap();
+        for provider in [UnlockProvider::Gopass, UnlockProvider::File] {
+            assert_eq!(&*fixture.cli.lookup_key(&id, provider).unwrap().0, &key);
+        }
+        fixture.cli.key_dir = None;
+        assert!(
+            fixture
+                .cli
+                .copy_key(&id, &key, UnlockProvider::File)
+                .is_err()
+        );
+        let old: MachinePreferences = serde_json::from_str(
+            r#"{"remember_unlock":true,"provider":"gopass","device_id":null}"#,
+        )
+        .unwrap();
+        assert!(old.previous_provider.is_none());
+    }
+    #[test]
+    fn selecting_the_old_provider_again_leaves_no_copy_to_remove() {
+        let mut preferences = MachinePreferences {
+            provider: UnlockProvider::File,
+            previous_provider: Some(UnlockProvider::Gopass),
+            ..Default::default()
+        };
+        assert_eq!(preferences.old_copy(), Some(UnlockProvider::Gopass));
+        preferences.select(UnlockProvider::Gopass);
+        assert_eq!(preferences.previous_provider, None);
     }
     #[test]
     fn structured_records_use_live_password_sidecar_and_import_public_database_fields() {

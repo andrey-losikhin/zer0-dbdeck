@@ -134,7 +134,7 @@ fn load_deferred_catalog(ui: &Rc<Ui>) {
         return;
     };
     if block_if_broken(ui, &profile_session_key(&profile), None) {
-        // The PostgreSQL tree can still be drawn from memory.
+        // The tree can still be drawn from memory.
         catalog_tree::render(ui);
     } else {
         show_table_catalog(ui);
@@ -142,6 +142,13 @@ fn load_deferred_catalog(ui: &Rc<Ui>) {
 }
 
 // Search --------------------------------------------------------------------
+
+/// `query` is lowercase.
+pub(super) fn profile_matches(profile: &ConnectionProfile, query: &str) -> bool {
+    [&profile.name, &profile.host, &profile.database]
+        .iter()
+        .any(|field| field.to_lowercase().contains(query))
+}
 
 /// Connections matching the sidebar search, grouped the way the list shows them.
 pub(super) fn filter_profiles<'a>(
@@ -160,31 +167,13 @@ pub(super) fn filter_profiles<'a>(
             .iter()
             .filter(|profile| {
                 profile.environment.label() == environment.label()
-                    && [&profile.name, &profile.host, &profile.database]
-                        .iter()
-                        .any(|field| field.to_lowercase().contains(&query))
+                    && profile_matches(profile, &query)
             })
             .collect::<Vec<_>>();
         (environment, group)
     })
     .filter(|(_, group)| !group.is_empty())
     .collect()
-}
-
-/// Enter in the sidebar search: same action as clicking the first result.
-pub(super) fn activate_first_profile(ui: &Rc<Ui>) {
-    let query = ui.profile_search.text();
-    if query.trim().is_empty() {
-        return;
-    }
-    let first = ui.store.borrow().as_ref().and_then(|store| {
-        filter_profiles(&store.profiles, &query)
-            .first()
-            .and_then(|(_, group)| group.first().map(|profile| (*profile).clone()))
-    });
-    if let Some(profile) = first {
-        activate_profile_row(ui, &profile);
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -194,6 +183,8 @@ enum Kind {
     Database,
     Table,
     View,
+    MaterializedView,
+    ForeignTable,
 }
 
 impl Kind {
@@ -204,15 +195,16 @@ impl Kind {
             Self::Database => "База",
             Self::Table => "Таблица",
             Self::View => "Представление",
+            Self::MaterializedView => "Мат. представление",
+            Self::ForeignTable => "Внешняя таблица",
         }
     }
 
     /// Tables and views are ranked together.
     fn rank(self) -> Self {
-        if self == Self::View {
-            Self::Table
-        } else {
-            self
+        match self {
+            Self::View | Self::MaterializedView | Self::ForeignTable => Self::Table,
+            other => other,
         }
     }
 }
@@ -287,7 +279,7 @@ fn search(entries: &[Entry], query: &str, limit: usize) -> (Vec<usize>, usize) {
 }
 
 /// Saved connections plus open ones missing from the store.
-fn known_profiles(ui: &Ui) -> Vec<ConnectionProfile> {
+pub(super) fn known_profiles(ui: &Ui) -> Vec<ConnectionProfile> {
     let mut profiles = ui
         .store
         .borrow()
@@ -441,6 +433,8 @@ fn catalog_entries(ui: &Ui, profiles: &[ConnectionProfile]) -> Vec<Entry> {
             let kind = match object.kind {
                 database::DbObjectKind::Table => Kind::Table,
                 database::DbObjectKind::View => Kind::View,
+                database::DbObjectKind::MaterializedView => Kind::MaterializedView,
+                database::DbObjectKind::ForeignTable => Kind::ForeignTable,
             };
             found.entry(target.clone()).or_insert_with(|| {
                 Entry::new(
@@ -479,7 +473,9 @@ fn open(ui: &Rc<Ui>, entry: &Entry, new_tab: bool) {
                 return;
             };
             if matches!(profile.kind, DatabaseKind::PostgreSql) {
-                with_database_session(ui, profile, pool, |ui, _| show_sidebar(ui, "tables"));
+                with_database_session(ui, profile, pool, |ui, _| {
+                    ui.sidebar_toggle.set_active(true)
+                });
             } else {
                 with_database_session(ui, profile, pool, |ui, key| {
                     let profile = ui.sessions.borrow().get(key).map(|(p, _)| p.clone());
@@ -501,10 +497,11 @@ fn open(ui: &Rc<Ui>, entry: &Entry, new_tab: bool) {
             let object = DbObject {
                 schema: schema.clone(),
                 name: name.clone(),
-                kind: if entry.kind == Kind::View {
-                    database::DbObjectKind::View
-                } else {
-                    database::DbObjectKind::Table
+                kind: match entry.kind {
+                    Kind::View => database::DbObjectKind::View,
+                    Kind::MaterializedView => database::DbObjectKind::MaterializedView,
+                    Kind::ForeignTable => database::DbObjectKind::ForeignTable,
+                    _ => database::DbObjectKind::Table,
                 },
             };
             with_database_session(ui, profile, pool, move |ui, key| {

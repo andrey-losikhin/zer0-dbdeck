@@ -20,8 +20,8 @@ const COMMANDS: &[(&str, &str)] = &[
     ("<Control><Alt>Page_Down", "Следующее подключение"),
     ("<Control><Alt>Page_Up", "Предыдущее подключение"),
     ("<Control>b", "Свернуть / раскрыть боковую панель"),
-    ("<Alt>1", "Подключения"),
-    ("<Alt>2", "Таблицы"),
+    ("<Alt>1", "Дерево подключений"),
+    ("<Alt>2", "Поиск в дереве подключений"),
     ("<Control>comma", "Настройки"),
     ("<Control><Shift>d", "Структура таблицы и DDL"),
     ("<Control><Alt>h", "История SQL"),
@@ -355,7 +355,7 @@ fn palette_commands(
         .filter_map(|&(accelerator, title)| {
             let title = match accelerator {
                 "<Control><Shift>p" | "<Alt>d" => return None,
-                "<Control>t" | "<Alt>2" | "<Control><Shift>l" if !connected => return None,
+                "<Control>t" | "<Control><Shift>l" if !connected => return None,
                 "<Control>w" if active.is_none() => return None,
                 "<Control>Tab" | "<Control><Shift>Tab" if !quick_switcher::has_other_tabs(ui) => {
                     return None;
@@ -786,17 +786,14 @@ fn dispatch_with_focus(
         return true;
     }
     if is("<Alt>1") {
-        show_sidebar(ui, "connections");
-        ui.sidebar_stack.child_focus(gtk::DirectionType::TabForward);
+        ui.sidebar_toggle.set_active(true);
+        if !ui.objects.child_focus(gtk::DirectionType::TabForward) {
+            ui.table_filter.grab_focus();
+        }
         return true;
     }
-    if is("<Alt>2") {
-        show_sidebar(ui, "tables");
-        ui.table_filter.grab_focus();
-        return true;
-    }
-    if is("<Control><Shift>l") {
-        show_sidebar(ui, "tables");
+    if is("<Alt>2") || is("<Control><Shift>l") {
+        ui.sidebar_toggle.set_active(true);
         ui.table_filter.grab_focus();
         return true;
     }

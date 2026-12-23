@@ -21,9 +21,22 @@ Notable user-facing changes are recorded here. The project uses
 - SSH, SOCKS5 and HTTP CONNECT routes for PostgreSQL and MySQL/MariaDB profiles.
 - Quick switcher (`Ctrl+P`) for open tabs, connections, and the databases and
   tables loaded since start. Enter in the connection search opens the first result.
+- One tree for all connections with their state, a filter for open ones and one
+  search over connections and loaded objects.
+- Object groups with counters, table columns, foreign tables, materialized views,
+  functions, procedures, sequences and types in the tree.
+- Application logo and name in the header above the connection tree.
+- Colored icons per object type and an icon color setting.
+- The storage key can be kept in a private file on this computer to start without
+  a password prompt.
+- Export and import of selected connections in a file with its own password.
+- Expanding a closed connection connects it without leaving the current database;
+  the tree separates databases and highlights the active one.
 
 ### Changed
 
+- The tree replaces the left icon rail and the separate connection page.
+  Expanding a database no longer opens a tab or changes the active database.
 - Improved layouts for smaller windows, tab management, connection forms and
   filter controls.
 - Expanded cell previews and previews of pending table edits. Table browsing

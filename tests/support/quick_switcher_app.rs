@@ -410,10 +410,10 @@ fn quick_switcher_and_recent_tabs() {
     // PostgreSQL shows the tree and adds no group until a schema is chosen.
     let groups = ui.session_tabs.n_pages();
     let tabs_before = open_tabs(&ui);
-    show_sidebar(&ui, "connections");
+    ui.sidebar_toggle.set_active(false);
     choose_database(&ui, "postgres", 55432);
     until(|| shown_database(&ui) == Some((pg.id.clone(), "postgres".into())));
-    until(|| ui.sidebar_stack.visible_child_name().as_deref() == Some("tables"));
+    until(|| ui.sidebar_toggle.is_active());
     assert_eq!(ui.sessions.borrow().len(), sessions + 1);
     assert_eq!(ui.session_tabs.n_pages(), groups);
 
@@ -439,8 +439,8 @@ fn quick_switcher_and_recent_tabs() {
     ui.broken_sessions.borrow_mut().clear();
 
     // Enter in the sidebar search acts on the first row.
-    ui.profile_search.set_text("");
-    ui.profile_search.emit_by_name::<()>("activate", &[]);
+    ui.table_filter.set_text("");
+    ui.table_filter.emit_by_name::<()>("activate", &[]);
     until(|| ui.activity.active() == 0);
     close_profile_sessions(&ui, "switcher-53307");
     until(|| !is_profile_connected(&ui, "switcher-53307"));
@@ -451,8 +451,8 @@ fn quick_switcher_and_recent_tabs() {
             .values()
             .all(|catalog| catalog.profile_id != "switcher-53307")
     );
-    ui.profile_search.set_text("53307");
-    ui.profile_search.emit_by_name::<()>("activate", &[]);
+    ui.table_filter.set_text("53307");
+    ui.table_filter.emit_by_name::<()>("activate", &[]);
     until(|| is_profile_connected(&ui, "switcher-53307"));
     ui.window.close();
 }

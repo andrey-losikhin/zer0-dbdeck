@@ -1,4 +1,7 @@
-use crate::theme::ThemeMode;
+use crate::{
+    icons::{self, ObjectIcon},
+    theme::{IconColors, ThemeMode},
+};
 use adw::prelude::*;
 use relm4::{adw, gtk};
 
@@ -7,8 +10,11 @@ pub struct PreferencesUi {
     pub export_backup: gtk::Button,
     pub import_backup: gtk::Button,
     pub theme_selector: gtk::ComboBoxText,
+    pub icon_colors: gtk::ComboBoxText,
     pub remember_unlock: gtk::Button,
     pub unlock_provider: gtk::ComboBoxText,
+    pub forget_old_key: gtk::Button,
+    pub old_key_row: gtk::Box,
     pub import_gopass: gtk::Button,
     pub storage_path: gtk::Label,
     pub sql_directory: gtk::Button,
@@ -47,7 +53,12 @@ fn row(title: &str, description: &str, icon: &str, control: &impl IsA<gtk::Widge
     text.append(&label(title, "settings-row-title"));
     if matches!(
         title,
-        "Файл подключений" | "Менеджер ключа" | "Авторазблокировка" | "Общие пароли"
+        "Файл подключений"
+            | "Менеджер ключа"
+            | "Авторазблокировка"
+            | "Общие пароли"
+            | "Старая копия ключа"
+            | "Цвет иконок"
     ) {
         text.append(&label(description, "settings-description"));
     } else {
@@ -147,6 +158,24 @@ fn update_preview(preview: &gtk::Box, mode: ThemeMode) {
     }
 }
 
+/// Every tree icon with its name, colored like the tree itself.
+fn icon_legend() -> gtk::Grid {
+    let legend = gtk::Grid::new();
+    legend.set_widget_name("settings-icon-legend");
+    // "По цвету подключения" needs a sample connection color.
+    legend.add_css_class("settings-preview");
+    legend.set_column_spacing(18);
+    legend.set_row_spacing(8);
+    for (index, kind) in ObjectIcon::ALL.into_iter().enumerate() {
+        let item = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        item.add_css_class("connection-color-blue");
+        item.append(&icons::object(kind));
+        item.append(&gtk::Label::new(Some(kind.label())));
+        legend.attach(&item, (index % 3) as i32, (index / 3) as i32, 1, 1);
+    }
+    legend
+}
+
 pub fn build(parent: &adw::ApplicationWindow) -> PreferencesUi {
     let window = adw::Window::builder()
         .transient_for(parent)
@@ -190,9 +219,19 @@ pub fn build(parent: &adw::ApplicationWindow) -> PreferencesUi {
     unlock_provider.set_widget_name("unlock-provider");
     unlock_provider.append(Some("gopass"), "gopass / GPG-agent");
     unlock_provider.append(Some("system"), "Системная связка ключей");
-    general.append(&row("Менеджер ключа", "gopass хранит отдельную зашифрованную запись dbdeck-unlock. Системная связка может разблокироваться при входе в систему. Для смены менеджера сначала отключите автоматическую разблокировку.", "dialog-password-symbolic",&unlock_provider));
+    unlock_provider.append(Some("file"), "На этом компьютере (без запросов)");
+    general.append(&row("Менеджер ключа", "gopass хранит отдельную зашифрованную запись dbdeck-unlock. Системная связка может разблокироваться при входе в систему. «На этом компьютере» хранит ключ в файле с доступом только для вас и не показывает запросов. Риск: тот, кто получит доступ к вашей учётной записи или нешифрованному диску, откроет все сохранённые пароли.", "dialog-password-symbolic",&unlock_provider));
     let remember_unlock = gtk::Button::with_label("Включить…");
-    general.append(&row("Авторазблокировка", "Ключ хранится в выбранном менеджере паролей. На новом компьютере потребуется исходный мастер-пароль. Если связка заблокирована, она может запросить вход.", "changes-prevent-symbolic", &remember_unlock));
+    general.append(&row("Авторазблокировка", "Ключ хранится в выбранном месте. На новом компьютере потребуется исходный мастер-пароль. Если связка заблокирована, она может запросить вход.", "changes-prevent-symbolic", &remember_unlock));
+    let forget_old_key = gtk::Button::with_label("Удалить старую копию");
+    forget_old_key.set_widget_name("forget-old-key");
+    let old_key_row = row(
+        "Старая копия ключа",
+        "После смены менеджера прежняя запись остаётся на месте. Удалите её, если она больше не нужна.",
+        "user-trash-symbolic",
+        &forget_old_key,
+    );
+    general.append(&old_key_row);
     let import_gopass = gtk::Button::with_label("Добавить из gopass…");
     general.append(&row("Общие пароли", "Записи zer0-gopass-tui / zer0-waypass. Импорт параметров БД; пароль читается из gopass при каждом подключении и не дублируется в DBDeck.", "dialog-password-symbolic", &import_gopass));
     general.append(&row(
@@ -270,6 +309,25 @@ pub fn build(parent: &adw::ApplicationWindow) -> PreferencesUi {
         }
     });
     appearance.append(&preview);
+    let icon_colors = gtk::ComboBoxText::new();
+    icon_colors.set_widget_name("settings-icon-colors");
+    for mode in IconColors::ALL {
+        icon_colors.append(Some(mode.id()), mode.label());
+    }
+    appearance.append(&row(
+        "Цвет иконок",
+        "По типу: таблицы, представления и функции отличаются цветом. По цвету подключения: вся ветка одного цвета. Одноцветные: различается только форма.",
+        "applications-graphics-symbolic",
+        &icon_colors,
+    ));
+    let legend = icon_legend();
+    let weak_legend = legend.downgrade();
+    icon_colors.connect_changed(move |selector| {
+        if let Some(legend) = weak_legend.upgrade() {
+            IconColors::from_id(selector.active_id().as_deref()).apply(&legend);
+        }
+    });
+    appearance.append(&legend);
     let appearance_scroll = gtk::ScrolledWindow::builder()
         .hscrollbar_policy(gtk::PolicyType::Never)
         .child(&appearance)
@@ -290,8 +348,11 @@ pub fn build(parent: &adw::ApplicationWindow) -> PreferencesUi {
         export_backup,
         import_backup,
         theme_selector,
+        icon_colors,
         remember_unlock,
         unlock_provider,
+        forget_old_key,
+        old_key_row,
         import_gopass,
         storage_path,
         sql_directory,

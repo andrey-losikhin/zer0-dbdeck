@@ -1,147 +1,196 @@
 use super::*;
 use native_backup::DumpMode;
 
-pub(super) fn install(
-    ui: &Rc<Ui>,
-    card: &gtk::Box,
-    actions: &gtk::Box,
-    profile: &ConnectionProfile,
-) {
-    let button = gtk::MenuButton::new();
-    button.set_icon_name("view-more-symbolic");
-    button.set_tooltip_text(Some("Действия с подключением (Menu)"));
-    button.add_css_class("flat");
-    let popover = gtk::Popover::new();
-    popover.set_autohide(true);
-    let content = gtk::Box::new(gtk::Orientation::Vertical, 2);
-    let select = sql_menu_action(
-        &content,
-        &popover,
+#[derive(Clone, Copy, PartialEq)]
+enum Action {
+    Edit,
+    OpenDatabase,
+    Schema,
+    Full,
+    Import,
+    Csv,
+    Duplicate,
+    DetachGopass,
+    Disconnect,
+    Delete,
+}
+
+/// Action, menu text, icon and the key that works on a focused row.
+const ACTIONS: [(Action, &str, &str, Option<&str>); 10] = [
+    (
+        Action::Edit,
+        "Изменить подключение…",
+        "document-edit-symbolic",
+        Some("<Alt>e"),
+    ),
+    (
+        Action::OpenDatabase,
         "Открыть базу данных…",
         "drive-harddisk-symbolic",
-    );
-    let owner = Rc::downgrade(ui);
-    let target = profile.clone();
-    select.connect_clicked(move |_| {
-        if let Some(ui) = owner.upgrade() {
-            select_connection_database(&ui, &target);
-        }
-    });
-    shortcuts::button(card, &select, "<Alt>d");
-    let schema = sql_menu_action(
-        &content,
-        &popover,
+        Some("<Alt>d"),
+    ),
+    (
+        Action::Schema,
         "Структура БД без данных…",
         "view-list-symbolic",
-    );
-    let full = sql_menu_action(
-        &content,
-        &popover,
+        Some("<Alt>b"),
+    ),
+    (
+        Action::Full,
         "Полная резервная копия БД…",
         "document-save-symbolic",
-    );
-    let import = sql_menu_action(
-        &content,
-        &popover,
+        Some("<Alt><Shift>b"),
+    ),
+    (
+        Action::Import,
         "Импорт SQL / восстановление БД…",
         "document-open-symbolic",
-    );
-    let weak = Rc::downgrade(ui);
-    let import_profile = profile.clone();
-    import.connect_clicked(move |_| {
-        if let Some(ui) = weak.upgrade() {
-            choose_import(&ui, &import_profile);
-        }
-    });
-    shortcuts::button(card, &import, "<Alt>i");
-    let csv = sql_menu_action(
-        &content,
-        &popover,
+        Some("<Alt>i"),
+    ),
+    (
+        Action::Csv,
         "Импорт CSV в таблицу…",
         "x-office-spreadsheet-symbolic",
-    );
-    let owner = Rc::downgrade(ui);
-    let csv_profile = profile.clone();
-    csv.connect_clicked(move |_| {
-        if let Some(ui) = owner.upgrade() {
-            csv_import_ui::choose(&ui, &csv_profile, None);
-        }
-    });
-    shortcuts::button(card, &csv, "<Alt><Shift>i");
-    content.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
-    let duplicate = sql_menu_action(
-        &content,
-        &popover,
+        Some("<Alt><Shift>i"),
+    ),
+    (
+        Action::Duplicate,
         "Дублировать подключение",
         "edit-copy-symbolic",
-    );
-    let owner = Rc::downgrade(ui);
-    let source = profile.clone();
-    duplicate.connect_clicked(move |_| {
-        if let Some(ui) = owner.upgrade() {
-            let after_unlock = ui.clone();
-            let source = source.clone();
-            ensure_vault_unlocked(&ui, move || duplicate_profile(&after_unlock, &source));
-        }
-    });
-    let delete = sql_menu_action(
-        &content,
-        &popover,
+        None,
+    ),
+    (
+        Action::DetachGopass,
+        "Сохранить пароль в DBDeck",
+        "dialog-password-symbolic",
+        None,
+    ),
+    (
+        Action::Disconnect,
+        "Отключить",
+        "network-offline-symbolic",
+        None,
+    ),
+    (
+        Action::Delete,
         "Удалить подключение…",
         "user-trash-symbolic",
-    );
-    let owner = Rc::downgrade(ui);
-    let profile_id = profile.id.clone();
-    let profile_name = profile.name.clone();
-    delete.connect_clicked(move |_| {
-        if let Some(ui) = owner.upgrade() {
-            let after_unlock = ui.clone();
-            let profile_id = profile_id.clone();
-            let profile_name = profile_name.clone();
-            ensure_vault_unlocked(&ui, move || {
-                show_delete_profile_dialog(&after_unlock, &profile_id, &profile_name)
-            });
+        Some("<Alt>Delete"),
+    ),
+];
+
+fn available(ui: &Ui, profile: &ConnectionProfile, action: Action) -> bool {
+    match action {
+        Action::DetachGopass => profile.gopass_entry.is_some(),
+        Action::Disconnect => is_profile_connected(ui, &profile.id),
+        _ => true,
+    }
+}
+
+fn run(ui: &Rc<Ui>, profile: &ConnectionProfile, action: Action) {
+    let owner = ui.clone();
+    let target = profile.clone();
+    match action {
+        Action::Edit => ensure_vault_unlocked(ui, move || {
+            show_connection_form(&owner, Some(target));
+        }),
+        Action::OpenDatabase => select_connection_database(ui, profile),
+        Action::Schema => choose(ui, profile, DumpMode::Schema),
+        Action::Full => choose(ui, profile, DumpMode::Full),
+        Action::Import => choose_import(ui, profile),
+        Action::Csv => csv_import_ui::choose(ui, profile, None),
+        Action::Duplicate => {
+            ensure_vault_unlocked(ui, move || duplicate_profile(&owner, &target));
         }
-    });
-    shortcuts::button(card, &delete, "<Alt>Delete");
-    popover.set_child(Some(&content));
-    button.set_popover(Some(&popover));
-    actions.append(&button);
-    for (action, mode) in [
-        (schema.clone(), DumpMode::Schema),
-        (full.clone(), DumpMode::Full),
-    ] {
+        Action::DetachGopass => {
+            ensure_vault_unlocked(ui, move || storage_ui::detach_gopass(&owner, &target));
+        }
+        Action::Disconnect => close_profile_sessions(ui, &profile.id),
+        Action::Delete => ensure_vault_unlocked(ui, move || {
+            show_delete_profile_dialog(&owner, &target.id, &target.name);
+        }),
+    }
+}
+
+fn popup(ui: &Rc<Ui>, row: &gtk::Box, profile: &ConnectionProfile, x: f64, y: f64) {
+    let popover = gtk::Popover::new();
+    popover.set_widget_name("connection-menu");
+    let content = gtk::Box::new(gtk::Orientation::Vertical, 2);
+    for (action, text, icon, accelerator) in ACTIONS {
+        if !available(ui, profile, action) {
+            continue;
+        }
+        if matches!(action, Action::Duplicate | Action::Delete) {
+            content.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+        }
+        let button = sql_menu_action(&content, &popover, text, icon);
+        if let Some((key, state)) = accelerator.and_then(gtk::accelerator_parse) {
+            button.set_tooltip_text(Some(&format!(
+                "{text} ({})",
+                gtk::accelerator_get_label(key, state)
+            )));
+        } else if action == Action::DetachGopass {
+            button.set_tooltip_text(Some(
+                "Пароль будет храниться в зашифрованном файле DBDeck, gopass и GPG больше не понадобятся",
+            ));
+        }
         let weak = Rc::downgrade(ui);
         let profile = profile.clone();
-        action.connect_clicked(move |_| {
+        button.connect_clicked(move |_| {
             if let Some(ui) = weak.upgrade() {
-                choose(&ui, &profile, mode);
+                run(&ui, &profile, action);
             }
         });
     }
-    shortcuts::button(card, &schema, "<Alt>b");
-    shortcuts::button(card, &full, "<Alt><Shift>b");
+    popover.set_child(Some(&content));
+    attach_tree_popover(ui, &popover, row, x, y);
+    popover.popup();
+}
+
+/// Context menu of a connection row and its keys.
+pub(super) fn install(ui: &Rc<Ui>, row: &gtk::Box, profile: &ConnectionProfile) {
     let gesture = gtk::GestureClick::new();
     gesture.set_button(3);
-    let menu = button.clone();
-    gesture.connect_pressed(move |gesture, _, _, _| {
+    gesture.set_propagation_phase(gtk::PropagationPhase::Capture);
+    let weak = Rc::downgrade(ui);
+    let target = profile.clone();
+    gesture.connect_pressed(move |gesture, _, x, y| {
         gesture.set_state(gtk::EventSequenceState::Claimed);
-        menu.popup();
+        if let (Some(ui), Some(row)) = (weak.upgrade(), gesture.widget().and_downcast::<gtk::Box>())
+        {
+            popup(&ui, &row, &target, x, y);
+        }
     });
-    card.add_controller(gesture);
+    row.add_controller(gesture);
     let keys = gtk::EventControllerKey::new();
-    let menu = button.clone();
-    keys.connect_key_pressed(move |_, key, _, state| {
+    keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+    let weak = Rc::downgrade(ui);
+    let target = profile.clone();
+    keys.connect_key_pressed(move |keys, key, _, state| {
+        let (Some(ui), Some(row)) = (weak.upgrade(), keys.widget().and_downcast::<gtk::Box>())
+        else {
+            return gtk::glib::Propagation::Proceed;
+        };
         if key == gtk::gdk::Key::Menu
             || (key == gtk::gdk::Key::F10 && state == gtk::gdk::ModifierType::SHIFT_MASK)
         {
-            menu.popup();
-            gtk::glib::Propagation::Stop
-        } else {
-            gtk::glib::Propagation::Proceed
+            popup(&ui, &row, &target, 24.0, f64::from(row.height()));
+            return gtk::glib::Propagation::Stop;
+        }
+        let action = ACTIONS.iter().find(|(action, _, _, accelerator)| {
+            available(&ui, &target, *action)
+                && accelerator
+                    .is_some_and(|accelerator| shortcuts::matches(accelerator, key, state))
+        });
+        match action {
+            Some((action, ..)) => {
+                run(&ui, &target, *action);
+                gtk::glib::Propagation::Stop
+            }
+            None => gtk::glib::Propagation::Proceed,
         }
     });
-    card.add_controller(keys);
+    row.add_controller(keys);
 }
 
 pub(super) fn choose(ui: &Rc<Ui>, profile: &ConnectionProfile, mode: DumpMode) {

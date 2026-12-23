@@ -14,6 +14,8 @@ use csv::{write_csv_header, write_csv_row};
 mod connection_transport;
 #[path = "../src/database.rs"]
 mod database;
+#[path = "../src/database_objects.rs"]
+mod database_objects;
 #[path = "../src/database_structure.rs"]
 mod database_structure;
 #[path = "../src/db_error.rs"]
@@ -1799,4 +1801,270 @@ fn transport_ssh_verifies_gateway_and_database_tls() {
             let error = DbPool::connect(&profile, &password).await.unwrap_err();
             assert!(error.contains("known_hosts"), "{error}");
         });
+}
+
+#[test]
+#[ignore = "requires Compose PostgreSQL; creates and drops a temporary schema and foreign server"]
+fn postgres_lists_foreign_tables_materialized_views_and_other_objects() {
+    use database_objects::ExtraKind;
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    runtime.block_on(async {
+        let profile = system_catalog_profile(DatabaseKind::PostgreSql, 55432, "dbdeck_test");
+        let password = std::env::var("DBDECK_PG_PASSWORD").unwrap();
+        let pool = DbPool::connect(&profile, &password).await.unwrap();
+        let DbPool::PostgreSql(raw) = &pool else {
+            panic!("expected PostgreSQL pool")
+        };
+        let schema = format!("dbdeck_it_objects_{}", unique_suffix());
+        // A wrapper without a handler is enough: the table is described, never read.
+        let setup = format!(
+            "CREATE SCHEMA {schema};
+             CREATE FOREIGN DATA WRAPPER {schema}_fdw;
+             CREATE SERVER {schema}_server FOREIGN DATA WRAPPER {schema}_fdw;
+             CREATE TABLE {schema}.plain (id int GENERATED ALWAYS AS IDENTITY, code varchar(5), PRIMARY KEY (code, id));
+             CREATE FOREIGN TABLE {schema}.remote (id int NOT NULL, title text)
+                 SERVER {schema}_server OPTIONS (table_name 'it''s');
+             CREATE TYPE {schema}.mood AS ENUM ('ok', 'bad');
+             CREATE DOMAIN {schema}.positive AS int CHECK (VALUE > 0);
+             CREATE TYPE {schema}.pair AS (a int, b text);
+             CREATE SEQUENCE {schema}.counter;
+             CREATE FUNCTION {schema}.twice(value int) RETURNS int LANGUAGE sql AS 'SELECT $1 * 2';
+             CREATE FUNCTION {schema}.twice(value text) RETURNS text LANGUAGE sql AS 'SELECT $1 || $1';
+             CREATE PROCEDURE {schema}.nothing() LANGUAGE sql AS 'SELECT 1';
+             CREATE VIEW {schema}.plain_view AS SELECT 1 AS one;
+             CREATE MATERIALIZED VIEW {schema}.totals AS
+                 SELECT 7 AS id, 'семь'::varchar(9) AS title, ARRAY[1, 2] AS list,
+                        'ok'::{schema}.mood AS mood, 3::{schema}.positive AS positive, '\\x00ff'::bytea AS raw;"
+        );
+        let created = sqlx::raw_sql(&setup).execute(raw).await;
+        let object = |name: &str, kind| DbObject {
+            schema: schema.clone(),
+            name: name.into(),
+            kind,
+        };
+        let matview = object("totals", DbObjectKind::MaterializedView);
+        let foreign = object("remote", DbObjectKind::ForeignTable);
+        let catalog = pool.list_tables(&profile).await;
+        let extras = pool.list_extra_objects(&schema).await;
+        let key_columns = pool
+            .list_columns(&object("plain", DbObjectKind::Table))
+            .await;
+        let view_columns = pool.list_columns(&matview).await;
+        let data = pool
+            .read_table_view_with_condition(
+                &matview,
+                &[],
+                Some("id = 7"),
+                Some(&database::TableSort {
+                    column: "title".into(),
+                    descending: true,
+                }),
+                0,
+            )
+            .await;
+        let view_ddl = pool.inspect_object(&matview).await;
+        let foreign_ddl = pool.inspect_object(&foreign).await;
+        sqlx::raw_sql(&format!(
+            "DROP SCHEMA IF EXISTS {schema} CASCADE;
+             DROP FOREIGN DATA WRAPPER IF EXISTS {schema}_fdw CASCADE;"
+        ))
+        .execute(raw)
+        .await
+        .unwrap();
+        created.unwrap();
+
+        let listed: Vec<_> = catalog
+            .unwrap()
+            .objects
+            .into_iter()
+            .filter(|object| object.schema == schema)
+            .map(|object| (object.name, object.kind))
+            .collect();
+        assert_eq!(
+            listed,
+            [
+                ("plain".to_owned(), DbObjectKind::Table),
+                ("plain_view".to_owned(), DbObjectKind::View),
+                ("remote".to_owned(), DbObjectKind::ForeignTable),
+                ("totals".to_owned(), DbObjectKind::MaterializedView),
+            ]
+        );
+        let extras: Vec<_> = extras
+            .unwrap()
+            .into_iter()
+            .map(|extra| (extra.kind, extra.name, extra.arguments))
+            .collect();
+        let row = |kind, name: &str, arguments: &str| (kind, name.to_owned(), arguments.to_owned());
+        assert_eq!(
+            extras,
+            [
+                row(ExtraKind::Function, "twice", "value integer"),
+                row(ExtraKind::Function, "twice", "value text"),
+                row(ExtraKind::Procedure, "nothing", ""),
+                // The identity sequence and automatic types are not listed.
+                row(ExtraKind::Sequence, "counter", ""),
+                row(ExtraKind::Type, "mood", ""),
+                row(ExtraKind::Type, "pair", ""),
+                row(ExtraKind::Type, "positive", ""),
+            ]
+        );
+        let columns: Vec<_> = key_columns
+            .unwrap()
+            .into_iter()
+            .map(|column| (column.name, column.data_type, column.primary_key))
+            .collect();
+        assert_eq!(
+            columns,
+            [
+                ("id".to_owned(), "integer".to_owned(), true),
+                ("code".to_owned(), "character varying(5)".to_owned(), true),
+            ]
+        );
+        assert_eq!(view_columns.unwrap().len(), 6);
+        let data = data.unwrap();
+        assert_eq!(
+            data.columns,
+            ["id", "title", "list", "mood", "positive", "raw"]
+        );
+        assert_eq!(data.rows.len(), 1);
+        assert_eq!(data.rows[0][1], CellValue::Text("семь".into()));
+        assert_eq!(data.rows[0][3], CellValue::Text("ok".into()));
+        assert!(data.primary_key.is_empty());
+        assert!(
+            view_ddl
+                .unwrap()
+                .ddl
+                .starts_with("CREATE MATERIALIZED VIEW ")
+        );
+        let ddl = foreign_ddl.unwrap().ddl;
+        assert!(ddl.starts_with("CREATE FOREIGN TABLE "), "{ddl}");
+        assert!(
+            ddl.contains(&format!(
+                ") SERVER {schema}_server OPTIONS (table_name 'it''s');"
+            )),
+            "{ddl}"
+        );
+        pool_close(pool).await;
+    });
+}
+
+fn mysql_family_other_objects(
+    kind: DatabaseKind,
+    port: u16,
+    key: &str,
+    root_key: &str,
+    sequences: bool,
+) {
+    use database_objects::ExtraKind;
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    runtime.block_on(async {
+        let profile = system_catalog_profile(kind, port, "dbdeck_test");
+        let pool = DbPool::connect(&profile, &std::env::var(key).unwrap())
+            .await
+            .unwrap();
+        // With the binary log on, only an administrator may create functions.
+        let mut admin_profile = profile.clone();
+        admin_profile.username = "root".into();
+        let admin = DbPool::connect(&admin_profile, &std::env::var(root_key).unwrap())
+            .await
+            .unwrap();
+        let DbPool::MySql(raw) = &admin else {
+            panic!("expected MySQL pool")
+        };
+        let name = format!("dbdeck_it_{}", unique_suffix());
+        let mut objects = vec![
+            (
+                "FUNCTION",
+                format!("CREATE FUNCTION {name}_f(a INT) RETURNS INT DETERMINISTIC RETURN a"),
+                format!("{name}_f"),
+            ),
+            (
+                "PROCEDURE",
+                format!("CREATE PROCEDURE {name}_p() SELECT 1"),
+                format!("{name}_p"),
+            ),
+        ];
+        if sequences {
+            objects.push((
+                "SEQUENCE",
+                format!("CREATE SEQUENCE {name}_s"),
+                format!("{name}_s"),
+            ));
+        }
+        let mut created = Vec::new();
+        for (_, sql, _) in &objects {
+            created.push(sqlx::raw_sql(sql).execute(raw).await);
+        }
+        let extras = pool.list_extra_objects("dbdeck_test").await;
+        let tables = pool.list_tables(&profile).await;
+        let columns = pool
+            .list_columns(&DbObject {
+                schema: "dbdeck_test".into(),
+                name: "sample_records".into(),
+                kind: DbObjectKind::Table,
+            })
+            .await;
+        for (kind, _, name) in &objects {
+            let _ = sqlx::raw_sql(&format!("DROP {kind} IF EXISTS {name}"))
+                .execute(raw)
+                .await;
+        }
+        for result in created {
+            result.unwrap();
+        }
+        let found: Vec<_> = extras
+            .unwrap()
+            .into_iter()
+            .filter(|extra| extra.name.starts_with(&name))
+            .map(|extra| extra.kind)
+            .collect();
+        let expected = [
+            ExtraKind::Function,
+            ExtraKind::Procedure,
+            ExtraKind::Sequence,
+        ];
+        assert_eq!(found, expected[..objects.len()]);
+        assert!(
+            !tables
+                .unwrap()
+                .objects
+                .iter()
+                .any(|object| object.name.starts_with(&name)),
+            "a sequence is not a table"
+        );
+        let columns = columns.unwrap();
+        assert_eq!(columns[0].name, "id");
+        assert!(columns[0].primary_key && !columns[1].primary_key);
+        assert!(
+            columns[1].data_type.starts_with("varchar("),
+            "{:?}",
+            columns[1]
+        );
+        pool_close(admin).await;
+        pool_close(pool).await;
+    });
+}
+
+#[test]
+#[ignore = "requires Compose MariaDB; creates and drops routines and a sequence"]
+fn mariadb_lists_other_objects() {
+    mysql_family_other_objects(
+        DatabaseKind::MariaDb,
+        53306,
+        "DBDECK_MARIADB_PASSWORD",
+        "DBDECK_MARIADB_ROOT_PASSWORD",
+        true,
+    );
+}
+
+#[test]
+#[ignore = "requires Compose MySQL; creates and drops routines"]
+fn mysql_lists_other_objects() {
+    mysql_family_other_objects(
+        DatabaseKind::MySql,
+        53307,
+        "DBDECK_MYSQL_PASSWORD",
+        "DBDECK_MYSQL_ROOT_PASSWORD",
+        false,
+    );
 }

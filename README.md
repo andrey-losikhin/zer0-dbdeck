@@ -35,7 +35,8 @@ builds are not supported.
 - CSV import with column mapping; streaming full-table CSV export.
 - Schema-only dumps, full database backups and native SQL/PostgreSQL custom restore.
 - The footer task menu shows running SQL and file operations, progress where available, cancellation and the last ten outcomes for the window.
-- Encrypted portable connection storage, OS-keyring/gopass auto-unlock and gopass references.
+- Encrypted portable connection storage, auto-unlock from the OS keyring, gopass or a private key file, and gopass references.
+- Export and import of selected connections in a separate encrypted file.
 - Command palette, searchable keyboard shortcuts and dark themes: Tokyo Night, Catppuccin Mocha, Gruvbox Dark, Nord, Rose Pine and Noctalia (follows `~/.config/noctalia/colors.json`).
 
 ## Requirements
@@ -216,11 +217,16 @@ local code; SQL files can contain native-client commands and cross-database stat
 Profiles, saved passwords, history and drafts live in the encrypted
 `$XDG_DATA_HOME/zer0-dbdeck/connections.dbdeck` file (normally under
 `~/.local/share`). Encryption uses AES-256-GCM and PBKDF2-HMAC-SHA256 with
-600,000 iterations. Auto-unlock can use the desktop keyring or gopass.
+600,000 iterations. Auto-unlock can use the desktop keyring, gopass or a key file
+on this computer (mode 0600). With the key file, anyone who can read your account's
+files can open the saved passwords.
 
 Copy the encrypted file or use the encrypted profile export to move machines.
 Keep the master password or transfer the configured unlock key securely; copying
 an OS-keyring entry is not automatic. Certificate/tool paths are machine-local.
+To move only some connections, use the export and import in the tree menu: the file
+has its own password and leaves out SQL history, saved views and local paths. SSH
+keys and certificates must be copied separately.
 Database backups and connection-profile backups are different things.
 
 ## Development and testing

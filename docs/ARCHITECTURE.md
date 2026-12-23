@@ -26,7 +26,10 @@ Rust bridge; Rust controls database access, clipboard data and staged writes.
 | SQL risk classification and source-table detection | `src/sql_risk.rs`, `src/query_edit.rs` |
 | SQL editor and completion | `src/sql_editor.rs` |
 | Grid bridge and local grid UI | `src/tabulator.rs`, `assets/grid/` |
-| Catalog and explicit database selection | `src/catalog_tree.rs`, `src/database_target_ui.rs` |
+| Connection tree: data and background loading, widgets | `src/catalog_tree.rs`, `src/tree_view.rs` |
+| Routines, sequences, types and columns of the tree | `src/database_objects.rs` |
+| Explicit database selection | `src/database_target_ui.rs` |
+| Moving selected connections between computers | `src/connection_transfer.rs`, `src/connection_transfer_ui.rs` |
 | Table metadata/DDL | `src/database_structure.rs`, `src/structure_ui.rs` |
 | CSV parser/import and wizard | `src/csv_input.rs`, `src/csv_import.rs`, `src/csv_import_ui.rs` |
 | Native backup/restore | `src/native_backup.rs`, `src/backup_ui.rs` |
@@ -53,8 +56,10 @@ time, `+ row`, and `Apply (N)` / `Rollback` for staged edits. The SQL pane keeps
 `Execute as Markdown` in the overflow menu and shows Auto Commit as a switch kept
 in sync with the transaction mode.
 
-The catalog tree lists databases, then schemas, then tables; there is no separate
-schema dropdown. System schemas (PostgreSQL `information_schema`, `pg_catalog`,
+The tree lists environments, connections, databases, schemas (PostgreSQL only),
+object groups, objects and columns; there is no separate schema dropdown. It is
+drawn from the data in `catalog_tree::State`, and only expanded nodes get widgets.
+Expanding a node loads it in the background and never changes the active session. System schemas (PostgreSQL `information_schema`, `pg_catalog`,
 `pg_toast`, `pg_temp_*`; MySQL/MariaDB `information_schema`, `mysql`, `sys`,
 `performance_schema`) are hidden by default. The `show_system_schemas` setting
 and the tree checkbox control them.

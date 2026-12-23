@@ -69,6 +69,52 @@ const DATABASE_ICONS: &[(&str, &str)] = &[
     ),
 ];
 
+const LOGO: &str = include_str!("../packaging/arch/io.github.andrey-losikhin.zer0-dbdeck.svg");
+
+// Drawn for DBDeck in the stroke style of the symbolic icons.
+const OBJECT_ICONS: &[(&str, &str)] = &[
+    (
+        "object-schema",
+        include_str!("../assets/icons/objects/schema.svg"),
+    ),
+    (
+        "object-view",
+        include_str!("../assets/icons/objects/view.svg"),
+    ),
+    (
+        "object-matview",
+        include_str!("../assets/icons/objects/matview.svg"),
+    ),
+    (
+        "object-foreign-table",
+        include_str!("../assets/icons/objects/foreign-table.svg"),
+    ),
+    (
+        "object-function",
+        include_str!("../assets/icons/objects/function.svg"),
+    ),
+    (
+        "object-procedure",
+        include_str!("../assets/icons/objects/procedure.svg"),
+    ),
+    (
+        "object-sequence",
+        include_str!("../assets/icons/objects/sequence.svg"),
+    ),
+    (
+        "object-type",
+        include_str!("../assets/icons/objects/type.svg"),
+    ),
+    (
+        "object-column",
+        include_str!("../assets/icons/objects/column.svg"),
+    ),
+    (
+        "object-key",
+        include_str!("../assets/icons/objects/key.svg"),
+    ),
+];
+
 // Original Penpot paths, normalized to 32px and GTK's symbolic stroke format.
 const SYMBOLIC_SOURCES: &[&str] = &[
     include_str!("../assets/icons/symbolic/database.svg"),
@@ -125,9 +171,10 @@ fn install() -> bool {
                     }
                 }
             }
-            for (name, svg) in DATABASE_ICONS {
+            for (name, svg) in DATABASE_ICONS.iter().chain(OBJECT_ICONS) {
                 files.push((directory.join(format!("dbdeck-{name}-symbolic.svg")), (*svg).to_owned()));
             }
+            files.push((directory.join("dbdeck-logo.svg"), LOGO.to_owned()));
             for (file, content) in files {
                 if fs::read_to_string(&file).ok().as_deref() != Some(&content) {
                     fs::write(file, content).map_err(|e| e.to_string())?;
@@ -175,6 +222,15 @@ pub fn set(image: &gtk::Image, name: &str, hovered: bool) {
     image.set_icon_name(Some(&icon));
 }
 
+pub fn logo() -> gtk::Image {
+    let icon = if install() {
+        "dbdeck-logo"
+    } else {
+        "image-missing-symbolic"
+    };
+    gtk::Image::from_icon_name(icon)
+}
+
 pub fn profile(name: &str, color: &str) -> gtk::Image {
     let icon = if install() {
         format!("dbdeck-{name}-{}", &color[1..])
@@ -182,4 +238,132 @@ pub fn profile(name: &str, color: &str) -> gtk::Image {
         "image-missing-symbolic".to_owned()
     };
     gtk::Image::from_icon_name(&icon)
+}
+
+/// What a tree icon stands for. Colors come from `theme::object_colors`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ObjectIcon {
+    Database,
+    Schema,
+    Table,
+    View,
+    MaterializedView,
+    ForeignTable,
+    Function,
+    Procedure,
+    Sequence,
+    Type,
+    Column,
+    Key,
+}
+
+impl ObjectIcon {
+    pub const ALL: [Self; 12] = [
+        Self::Database,
+        Self::Schema,
+        Self::Table,
+        Self::View,
+        Self::MaterializedView,
+        Self::ForeignTable,
+        Self::Function,
+        Self::Procedure,
+        Self::Sequence,
+        Self::Type,
+        Self::Column,
+        Self::Key,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Database => "База данных",
+            Self::Schema => "Схема",
+            Self::Table => "Таблица",
+            Self::View => "Представление",
+            Self::MaterializedView => "Материализованное представление",
+            Self::ForeignTable => "Внешняя таблица",
+            Self::Function => "Функция",
+            Self::Procedure => "Процедура",
+            Self::Sequence => "Последовательность",
+            Self::Type => "Тип",
+            Self::Column => "Колонка",
+            Self::Key => "Ключ",
+        }
+    }
+
+    pub fn class(self) -> &'static str {
+        match self {
+            Self::Database => "object-icon-database",
+            Self::Schema => "object-icon-schema",
+            Self::Table => "object-icon-table",
+            Self::View => "object-icon-view",
+            Self::MaterializedView => "object-icon-matview",
+            Self::ForeignTable => "object-icon-foreign-table",
+            Self::Function => "object-icon-function",
+            Self::Procedure => "object-icon-procedure",
+            Self::Sequence => "object-icon-sequence",
+            Self::Type => "object-icon-type",
+            Self::Column => "object-icon-column",
+            Self::Key => "object-icon-key",
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Database => "database-closed",
+            Self::Schema => "object-schema",
+            Self::Table => "entity-table",
+            Self::View => "object-view",
+            Self::MaterializedView => "object-matview",
+            Self::ForeignTable => "object-foreign-table",
+            Self::Function => "object-function",
+            Self::Procedure => "object-procedure",
+            Self::Sequence => "object-sequence",
+            Self::Type => "object-type",
+            Self::Column => "object-column",
+            Self::Key => "object-key",
+        }
+    }
+}
+
+impl From<&crate::database::DbObjectKind> for ObjectIcon {
+    fn from(kind: &crate::database::DbObjectKind) -> Self {
+        use crate::database::DbObjectKind;
+        match kind {
+            DbObjectKind::Table => Self::Table,
+            DbObjectKind::View => Self::View,
+            DbObjectKind::MaterializedView => Self::MaterializedView,
+            DbObjectKind::ForeignTable => Self::ForeignTable,
+        }
+    }
+}
+
+/// A 16px tree icon; its color follows the "Цвет иконок" setting through CSS.
+pub fn object(kind: ObjectIcon) -> gtk::Image {
+    let image = gtk::Image::new();
+    set(&image, kind.name(), false);
+    image.set_pixel_size(16);
+    image.set_size_request(16, 16);
+    image.add_css_class("object-icon");
+    image.add_css_class(kind.class());
+    image
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_object_kind_has_its_own_icon() {
+        let known: Vec<_> = SOURCES
+            .iter()
+            .chain(DATABASE_ICONS)
+            .chain(OBJECT_ICONS)
+            .map(|(name, _)| *name)
+            .collect();
+        let mut names = std::collections::HashSet::new();
+        for kind in ObjectIcon::ALL {
+            assert!(known.contains(&kind.name()), "{kind:?}");
+            assert!(names.insert(kind.name()), "{kind:?} shares an icon");
+        }
+    }
 }

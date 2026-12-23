@@ -92,15 +92,59 @@ fn postgres_schema_opens_on_explicit_choice() {
         "PostgreSQL schemas are chosen in the tree"
     );
 
+    // A single click only expands: no tab, no change of the selected session.
     find_schema_button(ui.objects.upcast_ref(), tooltip)
         .unwrap()
         .emit_clicked();
-    let audit = workspace_ui::key(&profile, Some("audit"));
-    assert_eq!(
-        ui.session_tabs.n_pages(),
-        1,
-        "one click opens the schema tab"
+    assert!(ui.catalog_tree.borrow().schema_expanded[&(session.clone(), "audit".into())]);
+    assert_eq!(ui.session_tabs.n_pages(), 0, "expanding opens no tab");
+    assert!(ui.workspace_groups.borrow().is_empty());
+
+    // A database of the same server is loaded without being selected.
+    let mut sibling = profile.clone();
+    sibling.database = "postgres".into();
+    let sibling_key = profile_session_key(&sibling);
+    catalog_tree::databases_loaded(
+        &ui,
+        &profile,
+        vec!["dbdeck_test".into(), "postgres".into(), "missing_db".into()],
     );
+    find_schema_button(ui.objects.upcast_ref(), "Открыть базу postgres")
+        .unwrap()
+        .emit_clicked();
+    until(|| find_schema_button(ui.objects.upcast_ref(), "postgres: public").is_some());
+    assert!(ui.sessions.borrow().contains_key(&sibling_key));
+    assert_eq!(ui.session_tabs.n_pages(), 0);
+    assert_eq!(
+        profile_session_key(ui.current_profile.borrow().as_ref().unwrap()),
+        session,
+        "expanding another database keeps the selected one"
+    );
+    assert_eq!(
+        ui.desired_database_session.borrow().as_deref(),
+        None,
+        "nothing asked to select a session"
+    );
+    // The failure is shown in the row, without a dialog.
+    find_schema_button(ui.objects.upcast_ref(), "Открыть базу missing_db")
+        .unwrap()
+        .emit_clicked();
+    until(|| has_css_class(ui.objects.upcast_ref(), "tree-row-error"));
+    assert!(
+        gtk::Window::list_toplevels()
+            .iter()
+            .filter_map(|w| w.downcast_ref::<gtk::Window>())
+            .all(|w| w.transient_for().is_none() || !w.is_visible())
+    );
+    // Selecting the background database later prepares its workspace.
+    open_database_session(&ui, sibling, pool.clone(), "postgres");
+    assert!(ui.session_table_tabs.borrow().contains_key(&sibling_key));
+    select_session(&ui, &session);
+    close_session(&ui, &sibling_key);
+
+    open_schema_in_tree(&ui, &profile, "audit");
+    let audit = workspace_ui::key(&profile, Some("audit"));
+    assert_eq!(ui.session_tabs.n_pages(), 1, "opening adds the schema tab");
     assert!(workspace_ui::is_active(&ui, &audit));
     let tab = ui.session_tabs.nth_page(Some(0)).unwrap();
     let label = ui.session_tabs.tab_label(&tab).unwrap();
@@ -120,12 +164,14 @@ fn postgres_schema_opens_on_explicit_choice() {
     assert!(ui.table_tabs.is_visible());
     grid_app_tests::layout_snapshot(&ui.window, "target/schema-open.png");
 
-    // Re-rendered tree: clicking the already active schema only toggles it.
+    // Clicking the active schema only toggles it.
     find_schema_button(ui.objects.upcast_ref(), tooltip)
         .unwrap()
         .emit_clicked();
     assert_eq!(ui.session_tabs.n_pages(), 1);
-    println!("PostgreSQL: no auto schema tab; one click opens schema; empty group offers SQL");
+    println!(
+        "PostgreSQL: click expands without tabs; explicit opening adds one; empty group offers SQL"
+    );
     ui.window.close();
     runtime.block_on(async {
         if let DbPool::PostgreSql(p) = pool {

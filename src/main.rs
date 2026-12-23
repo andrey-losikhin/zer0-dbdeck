@@ -8,9 +8,12 @@ mod csv_input;
 use csv::{write_csv_header, write_csv_row};
 mod backup_ui;
 mod connection_tls_ui;
+mod connection_transfer;
+mod connection_transfer_ui;
 mod connection_transport;
 mod connection_transport_ui;
 mod database;
+mod database_objects;
 mod database_structure;
 mod database_target_ui;
 mod db_error;
@@ -22,7 +25,6 @@ mod mru;
 mod namespace_ui;
 mod native_backup;
 mod noctalia;
-mod object_search;
 mod output_file;
 mod preferences_ui;
 mod production_ui;
@@ -48,6 +50,7 @@ mod table_relations_ui;
 mod tabulator;
 mod theme;
 mod transfer;
+mod tree_view;
 mod ui_layout;
 mod workspace_ui;
 
@@ -78,12 +81,24 @@ use theme::ThemeMode;
 use uuid::Uuid;
 
 #[derive(Debug)]
+/// Only the latest catalog request of a session may update its tree node.
+struct CatalogRequest {
+    profile: ConnectionProfile,
+    id: u64,
+}
+
 enum Event {
     VaultAutoUnlock(Result<secret_store::Secret, String>),
     KeyringChanged(bool, Result<(), String>),
+    KeyMoved(secret_store::UnlockProvider, Result<(), String>),
+    OldKeyForgotten(Result<(), String>),
+    GopassDetached(String, Result<secret_store::Secret, String>),
     GopassImported(Result<ConnectionProfile, String>),
+    ConnectionsExported(Result<usize, String>),
     Tested(u64, u64, Result<(), String>),
     Connected(String, ConnectionProfile, Result<DbPool, String>),
+    /// Names for the tree of a server whose own database is already open.
+    ServerDatabases(ConnectionProfile, Result<Vec<String>, String>),
     ServerIcon(String, &'static str),
     /// A DB call proved the connection of this session key is gone. Always sent
     /// before the regular result event of the same call.
@@ -96,8 +111,18 @@ enum Event {
         previous: DbPool,
         result: Result<DbPool, String>,
     },
-    TablesLoaded(u64, u64, Result<TableCatalog, String>),
-    DatabasesLoaded(u64, u64, Result<Vec<String>, String>),
+    TablesLoaded(u64, u64, CatalogRequest, Result<TableCatalog, String>),
+    /// Metadata for a tree node; never changes the selected session.
+    CatalogLoaded(CatalogRequest, Result<TableCatalog, String>),
+    /// Columns or other objects of an opened tree node; the number is its request.
+    TreeDetails(
+        catalog_tree::DetailNode,
+        u64,
+        Result<catalog_tree::Details, String>,
+    ),
+    /// A database connected only to fill its tree node.
+    BackgroundConnected(String, ConnectionProfile, Result<DbPool, String>),
+    DatabasesLoaded(u64, u64, CatalogRequest, Result<Vec<String>, String>),
     NamespaceChoices(String, u64, Result<Vec<String>, String>),
     TableLoaded(
         String,
@@ -258,6 +283,7 @@ struct Ui {
     last_active: RefCell<HashMap<String, std::time::Instant>>,
     remember_unlock_button: gtk::Button,
     unlock_provider: gtk::ComboBoxText,
+    old_key_row: gtk::Box,
     storage_path_label: gtk::Label,
     transfer_cancel: RefCell<Option<Arc<transfer::Cancellation>>>,
     background_tasks: BackgroundTasks,
@@ -270,18 +296,16 @@ struct Ui {
     active_theme: Rc<Cell<ThemeMode>>,
     preferences: adw::Window,
     application_menu: gtk::MenuButton,
-    sidebar_stack: gtk::Stack,
+    /// Never cleared, so tree popovers are parented here.
+    sidebar: gtk::Box,
     sidebar_toggle: gtk::ToggleButton,
     layout: Rc<RefCell<ui_layout::Layout>>,
-    connections_nav: gtk::Button,
-    tables_nav: gtk::Button,
-    tables_hint: gtk::Label,
-    profiles: gtk::Box,
-    profile_search: gtk::SearchEntry,
     collapsed_environments: RefCell<HashSet<&'static str>>,
     objects: gtk::Box,
+    objects_scroll: gtk::ScrolledWindow,
+    connected_filter: gtk::ToggleButton,
+    tree_dirty: Cell<bool>,
     table_filter: gtk::SearchEntry,
-    object_search_branches: RefCell<Vec<object_search::Branch>>,
     system_schemas_toggle: gtk::CheckButton,
     /// Set while the toggle is changed programmatically, so `toggled` does not save it.
     system_schemas_syncing: Cell<bool>,
@@ -335,7 +359,6 @@ struct Ui {
     sql_draft_timers: RefCell<HashMap<String, gtk::glib::SourceId>>,
     restoring_drafts: Cell<bool>,
     selected_table_button: RefCell<Option<gtk::Button>>,
-    objects_available: Cell<bool>,
     tab_switching: Cell<bool>,
     pool: RefCell<Option<DbPool>>,
     sender: mpsc::Sender<Event>,
@@ -495,6 +518,28 @@ fn main() {
     app.run();
 }
 
+/// Widens the header part before the tabs up to the edge of the sidebar.
+fn align_header_tabs(
+    body: &gtk::Paned,
+    before: &[gtk::Widget],
+    filler: &gtk::ScrolledWindow,
+    spacer: &gtk::Box,
+) {
+    // Header padding, spacing and tab strip margin take 20px; the tabs start 6px past the sidebar.
+    const INSET: i32 = 14;
+    const SPACING: i32 = 6;
+    let used: i32 = before
+        .iter()
+        .filter(|widget| widget.get_visible())
+        .map(|widget| widget.measure(gtk::Orientation::Horizontal, -1).1 + SPACING)
+        .sum();
+    spacer.set_size_request((body.position() - INSET - used).max(0), -1);
+    filler.set_visible(
+        body.start_child()
+            .is_some_and(|sidebar| sidebar.get_visible()),
+    );
+}
+
 fn build_window(app: &adw::Application, runtime: Arc<tokio::runtime::Runtime>) -> Rc<Ui> {
     let layout = Rc::new(RefCell::new(ui_layout::Layout::load()));
     let app_title = app_instance::AppInstance::current().title();
@@ -510,9 +555,47 @@ fn build_window(app: &adw::Application, runtime: Arc<tokio::runtime::Runtime>) -
     let header = gtk::Box::new(gtk::Orientation::Horizontal, 6);
     header.add_css_class("titlebar");
     header.add_css_class("workspace-header");
+    // As wide as the sidebar, so that the tabs start to the right of it.
+    let header_start = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    header_start.set_widget_name("header-start");
+    header.append(&header_start);
     let start_controls = gtk::WindowControls::new(gtk::PackType::Start);
     start_controls.set_valign(gtk::Align::Center);
-    header.append(&start_controls);
+    header_start.append(&start_controls);
+    let sidebar_toggle = gtk::ToggleButton::new();
+    sidebar_toggle.set_icon_name("sidebar-show-symbolic");
+    sidebar_toggle.set_tooltip_text(Some("Боковая панель (Ctrl+B)"));
+    sidebar_toggle.set_widget_name("sidebar-toggle");
+    sidebar_toggle.set_valign(gtk::Align::Center);
+    sidebar_toggle.add_css_class("flat");
+    sidebar_toggle.set_active(!layout.borrow().sidebar_collapsed);
+    header_start.append(&sidebar_toggle);
+    let brand = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    brand.set_widget_name("header-brand");
+    brand.set_valign(gtk::Align::Center);
+    let logo = icons::logo();
+    logo.set_pixel_size(26);
+    brand.append(&logo);
+    let brand_name = gtk::Label::new(Some(app_title));
+    brand_name.add_css_class("heading");
+    brand_name.set_ellipsize(gtk::pango::EllipsizeMode::End);
+    brand.append(&brand_name);
+    sidebar_toggle
+        .bind_property("active", &brand, "visible")
+        .sync_create()
+        .build();
+    header_start.append(&brand);
+    // A scrolled window has no minimum width: a narrow window shrinks this filler
+    // instead of growing or cutting its buttons.
+    let header_spacer = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    let header_filler = gtk::ScrolledWindow::builder()
+        .child(&header_spacer)
+        .hscrollbar_policy(gtk::PolicyType::External)
+        .vscrollbar_policy(gtk::PolicyType::Never)
+        .can_target(false)
+        .build();
+    header_filler.set_propagate_natural_width(true);
+    header_start.append(&header_filler);
     let tab_strip = tab_strip::TabStrip::new(app_title);
     header.append(&tab_strip.root);
     // Keep native titlebar gestures without reserving space for a centered title.
@@ -561,8 +644,11 @@ fn build_window(app: &adw::Application, runtime: Arc<tokio::runtime::Runtime>) -
         export_backup,
         import_backup,
         theme_selector,
+        icon_colors,
         remember_unlock,
         unlock_provider,
+        forget_old_key,
+        old_key_row,
         import_gopass,
         storage_path,
         sql_directory,
@@ -586,135 +672,148 @@ fn build_window(app: &adw::Application, runtime: Arc<tokio::runtime::Runtime>) -
     body.set_vexpand(true);
     body.set_position(layout.borrow().sidebar_width);
     body.set_resize_start_child(false);
-    // Иначе Paned сжимает левую часть и обрезает полосу иконок.
+    // Иначе Paned сжимает панель и обрезает её кнопки.
     body.set_shrink_start_child(false);
     // Оставляем рабочей области место для кнопок при сужении окна.
     body.set_shrink_end_child(false);
-    let left_area = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-    let navigation_rail = gtk::Box::new(gtk::Orientation::Vertical, 12);
-    navigation_rail.set_size_request(54, -1);
-    navigation_rail.add_css_class("navigation-rail");
-    let connections_nav = navigation_rail_button("database", "Подключения");
-    connections_nav.add_css_class("sidebar-nav-button");
-    connections_nav.add_css_class("sidebar-nav-active");
-    update_navigation_rail_icon(&connections_nav, "database");
-    let tables_nav = navigation_rail_button("tables", "Таблицы");
-    tables_nav.add_css_class("sidebar-nav-button");
-    update_navigation_rail_icon(&tables_nav, "tables");
-    let settings_button = navigation_rail_button("settings", "Общие настройки");
-    settings_button.add_css_class("sidebar-nav-button");
-    update_navigation_rail_icon(&settings_button, "settings");
-    navigation_rail.append(&connections_nav);
-    navigation_rail.append(&tables_nav);
-    navigation_rail.append(&settings_button);
-    let sidebar_toggle = gtk::ToggleButton::new();
-    sidebar_toggle.set_icon_name("sidebar-show-symbolic");
-    sidebar_toggle.set_tooltip_text(Some("Боковая панель (Ctrl+B)"));
-    sidebar_toggle.set_widget_name("sidebar-toggle");
-    sidebar_toggle.set_active(!layout.borrow().sidebar_collapsed);
-    navigation_rail.append(&sidebar_toggle);
-    let sidebar = gtk::Box::new(gtk::Orientation::Vertical, 10);
-    let connections_toolbar = gtk::Box::new(gtk::Orientation::Horizontal, 5);
-    let connections_title = gtk::Label::new(Some("Подключения"));
-    connections_title.set_xalign(0.0);
-    connections_title.set_hexpand(true);
-    connections_title.add_css_class("sidebar-title");
-    connections_toolbar.append(&connections_title);
-    let add_button = gtk::Button::new();
-    let add_icon = penpot_icon_image("add");
-    add_button.set_child(Some(&add_icon));
-    add_button.set_tooltip_text(Some("Создать подключение"));
-    add_button.add_css_class("flat");
-    add_button.add_css_class("add-connection-button");
-    set_penpot_icon_hover(&add_button, &add_icon, "add");
-    connections_toolbar.append(&add_button);
-    sidebar.append(&connections_toolbar);
+    let sidebar = gtk::Box::new(gtk::Orientation::Vertical, 8);
+    sidebar.set_size_request(ui_layout::MIN_SIDEBAR_WIDTH, -1);
     sidebar.add_css_class("sidebar-panel");
-    let profile_search = gtk::SearchEntry::new();
-    profile_search.set_placeholder_text(Some("Поиск подключений"));
-    sidebar.append(&profile_search);
-    let profiles = gtk::Box::new(gtk::Orientation::Vertical, 1);
-    let profile_scroll = gtk::ScrolledWindow::builder()
-        .vexpand(true)
-        .child(&profiles)
+    let tree_toolbar = gtk::Box::new(gtk::Orientation::Horizontal, 2);
+    tree_toolbar.add_css_class("tree-toolbar");
+    let tree_button = |icon: &str, tooltip: &str| {
+        let button = gtk::Button::from_icon_name(icon);
+        button.add_css_class("flat");
+        button.set_tooltip_text(Some(tooltip));
+        tree_toolbar.append(&button);
+        button
+    };
+    let add_button = tree_button("list-add-symbolic", "Создать подключение (Ctrl+Shift+N)");
+    add_button.set_widget_name("tree-add-connection");
+    let collapse_button = tree_button("view-restore-symbolic", "Свернуть всё");
+    collapse_button.set_widget_name("tree-collapse");
+    let refresh_button = tree_button("view-refresh-symbolic", "Обновить дерево");
+    refresh_button.set_widget_name("tree-refresh");
+    let reveal_button = tree_button(
+        "find-location-symbolic",
+        "Показать открытую таблицу в дереве",
+    );
+    reveal_button.set_widget_name("tree-reveal");
+    let connected_filter = gtk::ToggleButton::with_label("0/0");
+    connected_filter.set_widget_name("tree-connected-filter");
+    connected_filter.add_css_class("flat");
+    connected_filter.set_hexpand(true);
+    connected_filter.set_halign(gtk::Align::End);
+    connected_filter.set_tooltip_text(Some("Только подключённые (открыто/всего)"));
+    tree_toolbar.append(&connected_filter);
+    let tree_menu = gtk::MenuButton::builder()
+        .icon_name("view-more-symbolic")
+        .tooltip_text("Меню дерева")
         .build();
-    sidebar.append(&profile_scroll);
-    let objects_page = gtk::Box::new(gtk::Orientation::Vertical, 8);
-    objects_page.add_css_class("sidebar-panel");
-    let tables_hint = gtk::Label::new(Some(
-        "Таблицы появятся после подключения к базе данных. Откройте раздел «Подключения» и выберите сервер.",
-    ));
-    tables_hint.set_widget_name("tables-hint");
-    tables_hint.set_wrap(true);
-    tables_hint.set_xalign(0.0);
-    tables_hint.add_css_class("dim-label");
-    objects_page.append(&tables_hint);
-    let (namespace_row, namespace_label, namespace_selector, namespace_spinner) =
-        namespace_ui::widgets();
-    objects_page.append(&namespace_row);
-    let table_filter = gtk::SearchEntry::new();
-    table_filter.set_placeholder_text(Some("Поиск баз, схем и таблиц"));
-    table_filter.set_tooltip_text(Some(
-        "Поиск в загруженном каталоге. Раскройте базу, чтобы загрузить её объекты.",
-    ));
-    table_filter.set_visible(false);
-    objects_page.append(&table_filter);
+    tree_menu.set_widget_name("tree-menu");
+    tree_menu.add_css_class("flat");
+    let tree_popover = gtk::Popover::new();
+    let tree_actions = gtk::Box::new(gtk::Orientation::Vertical, 2);
     let system_schemas_toggle = gtk::CheckButton::with_label("Системные схемы");
     system_schemas_toggle.set_widget_name("system-schemas-toggle");
     system_schemas_toggle.set_tooltip_text(Some(
         "Показывать служебные схемы: information_schema, pg_catalog, mysql, sys",
     ));
-    table_filter
-        .bind_property("visible", &system_schemas_toggle, "visible")
-        .sync_create()
-        .build();
-    objects_page.append(&system_schemas_toggle);
-    let objects = gtk::Box::new(gtk::Orientation::Vertical, 3);
+    tree_actions.append(&system_schemas_toggle);
+    let transfer_action = |icon: &str, label: &str, name: &str| {
+        let button = context_menu_action(icon, label);
+        button.set_widget_name(name);
+        tree_actions.append(&button);
+        button
+    };
+    let export_connections = transfer_action(
+        "document-save-symbolic",
+        "Экспорт подключений…",
+        "tree-export-connections",
+    );
+    let import_connections = transfer_action(
+        "document-open-symbolic",
+        "Импорт подключений…",
+        "tree-import-connections",
+    );
+    tree_popover.set_child(Some(&tree_actions));
+    tree_menu.set_popover(Some(&tree_popover));
+    tree_toolbar.append(&tree_menu);
+    sidebar.append(&tree_toolbar);
+    let table_filter = gtk::SearchEntry::new();
+    table_filter.set_placeholder_text(Some("Поиск подключений, баз и таблиц"));
+    table_filter.set_tooltip_text(Some(
+        "Поиск по подключениям и загруженным объектам. Раскройте базу, чтобы загрузить её объекты.",
+    ));
+    sidebar.append(&table_filter);
+    let (namespace_row, namespace_label, namespace_selector, namespace_spinner) =
+        namespace_ui::widgets();
+    sidebar.append(&namespace_row);
+    let objects = gtk::Box::new(gtk::Orientation::Vertical, 1);
     let objects_scroll = gtk::ScrolledWindow::builder()
         .vexpand(true)
+        .hscrollbar_policy(gtk::PolicyType::Never)
         .child(&objects)
         .build();
-    objects_page.append(&objects_scroll);
-    let sidebar_stack = gtk::Stack::new();
-    sidebar_stack.add_css_class("sidebar-stack");
-    sidebar_stack.set_transition_type(gtk::StackTransitionType::None);
-    sidebar_stack.set_hexpand(true);
-    sidebar_stack.set_vexpand(true);
-    sidebar_stack.add_named(&sidebar, Some("connections"));
-    sidebar_stack.add_named(&objects_page, Some("tables"));
-    let sidebar_content = gtk::Box::new(gtk::Orientation::Vertical, 0);
-    sidebar_content.set_size_request(264, -1);
-    sidebar_content.append(&sidebar_stack);
-    left_area.append(&navigation_rail);
-    left_area.append(&sidebar_content);
-    body.set_start_child(Some(&left_area));
-    sidebar_content.set_visible(sidebar_toggle.is_active());
-    if !sidebar_toggle.is_active() {
-        body.set_position(54);
+    sidebar.append(&objects_scroll);
+    let settings_button = gtk::Button::new();
+    let settings_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    settings_row.append(&gtk::Image::from_icon_name("preferences-system-symbolic"));
+    settings_row.append(&gtk::Label::new(Some("Настройки")));
+    settings_button.set_child(Some(&settings_row));
+    settings_button.add_css_class("flat");
+    settings_button.set_tooltip_text(Some("Настройки (Ctrl+,)"));
+    sidebar.append(&settings_button);
+    body.set_start_child(Some(&sidebar));
+    sidebar.set_visible(sidebar_toggle.is_active());
+    let align_tabs: Rc<dyn Fn()> = Rc::new({
+        let body = body.downgrade();
+        let before = [
+            start_controls.clone().upcast::<gtk::Widget>(),
+            sidebar_toggle.clone().upcast(),
+            brand.clone().upcast(),
+        ];
+        let filler = header_filler.clone();
+        let spacer = header_spacer.clone();
+        move || {
+            let body = body.clone();
+            let (before, filler, spacer) = (before.clone(), filler.clone(), spacer.clone());
+            // Sizes must not change while the panes are being allocated.
+            gtk::glib::idle_add_local_once(move || {
+                if let Some(body) = body.upgrade() {
+                    align_header_tabs(&body, &before, &filler, &spacer);
+                }
+            });
+        }
+    });
+    {
+        let align_tabs = align_tabs.clone();
+        // The window controls get their buttons only once the window is shown.
+        window.connect_map(move |_| align_tabs());
     }
     {
+        let align_tabs = align_tabs.clone();
+        sidebar_toggle.connect_toggled(move |_| align_tabs());
+    }
+    body.connect_position_notify(move |_| align_tabs());
+    {
         let body = body.clone();
-        let content = sidebar_content.clone();
+        let sidebar = sidebar.clone();
         let layout = layout.clone();
         sidebar_toggle.connect_toggled(move |toggle| {
             let expanded = toggle.is_active();
-            if !expanded {
-                layout.borrow_mut().sidebar_width = body.position().max(318);
-            }
             layout.borrow_mut().sidebar_collapsed = !expanded;
-            content.set_visible(expanded);
-            body.set_position(if expanded {
-                layout.borrow().sidebar_width
-            } else {
-                54
-            });
+            sidebar.set_visible(expanded);
+            if expanded {
+                body.set_position(layout.borrow().sidebar_width);
+            }
         });
     }
     {
         let layout = layout.clone();
         let toggle = sidebar_toggle.clone();
         body.connect_position_notify(move |body| {
-            if toggle.is_active() && body.position() >= 318 {
+            if toggle.is_active() && body.position() >= ui_layout::MIN_SIDEBAR_WIDTH {
                 layout.borrow_mut().sidebar_width = body.position();
             }
         });
@@ -842,6 +941,21 @@ fn build_window(app: &adw::Application, runtime: Arc<tokio::runtime::Runtime>) -
             }
         });
     }
+    {
+        let selected = theme::load_icon_colors();
+        icon_colors.set_active_id(Some(selected.id()));
+        selected.apply(&window);
+        let window = window.downgrade();
+        icon_colors.connect_changed(move |selector| {
+            let selected = theme::IconColors::from_id(selector.active_id().as_deref());
+            if let Some(window) = window.upgrade() {
+                selected.apply(&window);
+            }
+            if let Err(error) = theme::save_icon_colors(selected) {
+                eprintln!("Не удалось сохранить цвет иконок: {error}");
+            }
+        });
+    }
     let (store, settings_error) = match SettingsStore::load() {
         Ok(store) => (Some(store), None),
         Err(error) => {
@@ -855,6 +969,7 @@ fn build_window(app: &adw::Application, runtime: Arc<tokio::runtime::Runtime>) -
     let ui = Rc::new(Ui {
         remember_unlock_button: remember_unlock,
         unlock_provider,
+        old_key_row,
         storage_path_label: storage_path,
         transfer_cancel: RefCell::new(None),
         background_tasks,
@@ -867,18 +982,15 @@ fn build_window(app: &adw::Application, runtime: Arc<tokio::runtime::Runtime>) -
         preferences,
         application_menu,
         window,
-        sidebar_stack: sidebar_stack.clone(),
+        sidebar,
         sidebar_toggle: sidebar_toggle.clone(),
         layout: layout.clone(),
-        connections_nav: connections_nav.clone(),
-        tables_nav: tables_nav.clone(),
-        tables_hint,
-        profiles,
-        profile_search,
         collapsed_environments: RefCell::new(HashSet::new()),
         objects,
+        objects_scroll,
+        connected_filter: connected_filter.clone(),
+        tree_dirty: Cell::new(false),
         table_filter,
-        object_search_branches: RefCell::new(Vec::new()),
         system_schemas_toggle: system_schemas_toggle.clone(),
         system_schemas_syncing: Cell::new(false),
         namespace_row,
@@ -931,7 +1043,6 @@ fn build_window(app: &adw::Application, runtime: Arc<tokio::runtime::Runtime>) -
         sql_draft_timers: RefCell::new(HashMap::new()),
         restoring_drafts: Cell::new(false),
         selected_table_button: RefCell::new(None),
-        objects_available: Cell::new(false),
         tab_switching: Cell::new(false),
         pool: RefCell::new(None),
         sender,
@@ -976,34 +1087,13 @@ fn build_window(app: &adw::Application, runtime: Arc<tokio::runtime::Runtime>) -
     let weak = Rc::downgrade(&ui);
     ui.table_filter.connect_search_changed(move |_| {
         if let Some(ui) = weak.upgrade() {
-            apply_table_list_filter(&ui);
-        }
-    });
-    let weak = Rc::downgrade(&ui);
-    ui.profile_search.connect_search_changed(move |_| {
-        if let Some(ui) = weak.upgrade() {
-            refresh_profiles(&ui);
-        }
-    });
-    let weak = Rc::downgrade(&ui);
-    ui.profile_search.connect_activate(move |_| {
-        if let Some(ui) = weak.upgrade() {
-            quick_switcher::activate_first_profile(&ui);
+            tree_view::render(&ui);
         }
     });
     let weak = Rc::downgrade(&ui);
     ui.table_filter.connect_activate(move |_| {
         if let Some(ui) = weak.upgrade() {
-            apply_table_list_filter(&ui);
-            let first = ui
-                .table_list_items
-                .borrow()
-                .iter()
-                .find(|(button, _)| button.is_visible())
-                .map(|(button, _)| button.clone());
-            if let Some(button) = first {
-                button.emit_clicked();
-            }
+            tree_view::activate_first(&ui);
         }
     });
     let weak = Rc::downgrade(&ui);
@@ -1034,7 +1124,7 @@ fn build_window(app: &adw::Application, runtime: Arc<tokio::runtime::Runtime>) -
             toggle.set_active(!toggle.is_active());
             ui.system_schemas_syncing.set(false);
         }
-        show_table_catalog(&ui);
+        catalog_tree::reload(&ui);
     });
     let weak = Rc::downgrade(&ui);
     ui.empty_session_sql.connect_clicked(move |_| {
@@ -1062,16 +1152,22 @@ fn build_window(app: &adw::Application, runtime: Arc<tokio::runtime::Runtime>) -
         }
     });
     refresh_profiles(&ui);
+    for (button, action) in [
+        (collapse_button, catalog_tree::collapse_all as fn(&Rc<Ui>)),
+        (refresh_button, catalog_tree::reload),
+        (reveal_button, tree_view::reveal_active),
+    ] {
+        let weak = Rc::downgrade(&ui);
+        button.connect_clicked(move |_| {
+            if let Some(ui) = weak.upgrade() {
+                action(&ui);
+            }
+        });
+    }
     let weak = Rc::downgrade(&ui);
-    connections_nav.connect_clicked(move |_| {
+    connected_filter.connect_toggled(move |_| {
         if let Some(ui) = weak.upgrade() {
-            show_sidebar(&ui, "connections");
-        }
-    });
-    let weak = Rc::downgrade(&ui);
-    tables_nav.connect_clicked(move |_| {
-        if let Some(ui) = weak.upgrade() {
-            show_sidebar(&ui, "tables");
+            tree_view::render(&ui);
         }
     });
     let weak = Rc::downgrade(&ui);
@@ -1101,6 +1197,25 @@ fn build_window(app: &adw::Application, runtime: Arc<tokio::runtime::Runtime>) -
             start_new_connection(&ui);
         }
     });
+    for (button, start) in [
+        (
+            &export_connections,
+            connection_transfer_ui::choose_export as fn(&Rc<Ui>),
+        ),
+        (&import_connections, connection_transfer_ui::choose_import),
+    ] {
+        let weak = Rc::downgrade(&ui);
+        let menu = tree_popover.downgrade();
+        button.connect_clicked(move |_| {
+            if let Some(menu) = menu.upgrade() {
+                menu.popdown();
+            }
+            if let Some(ui) = weak.upgrade() {
+                let after_unlock = ui.clone();
+                ensure_vault_unlocked(&ui, move || start(&after_unlock));
+            }
+        });
+    }
     let weak = Rc::downgrade(&ui);
     export_backup.connect_clicked(move |_| {
         if let Some(ui) = weak.upgrade() {
@@ -1154,16 +1269,20 @@ fn build_window(app: &adw::Application, runtime: Arc<tokio::runtime::Runtime>) -
         }
     });
     let weak = Rc::downgrade(&ui);
+    let provider = theme_provider.clone();
     adw::StyleManager::default().connect_notify_local(None, move |_, property| {
         if matches!(
             property.name(),
             "dark" | "accent-color" | "accent-color-rgba"
         ) {
             let weak = weak.clone();
+            let provider = provider.clone();
             gtk::glib::idle_add_local_once(move || {
                 if let Some(ui) = weak.upgrade()
                     && ui.active_theme.get() == ThemeMode::System
                 {
+                    // Icon colors differ between the light and the dark variant.
+                    theme::apply_mode(ThemeMode::System, &provider);
                     refresh_sql_editor_themes(&ui);
                 }
             });
@@ -1234,7 +1353,7 @@ fn build_window(app: &adw::Application, runtime: Arc<tokio::runtime::Runtime>) -
         }
     });
     shortcuts::install(&ui);
-    storage_ui::install(&ui, &import_gopass);
+    storage_ui::install(&ui, &import_gopass, &forget_old_key);
     ui.window.present();
     if let Some(error) = settings_error {
         show_error_dialog(&ui, "Ошибка настроек", &error);
@@ -1304,96 +1423,7 @@ fn prepare_exit(ui: &Rc<Ui>) -> bool {
 
 fn refresh_profiles(ui: &Rc<Ui>) {
     refresh_file_location_labels(ui);
-    clear_box(&ui.profiles);
-    let profiles = ui
-        .store
-        .borrow()
-        .as_ref()
-        .map(|s| s.profiles.clone())
-        .unwrap_or_default();
-    ui.profile_search.set_visible(!profiles.is_empty());
-    if profiles.is_empty() {
-        let empty = gtk::Label::new(Some("Подключений пока нет\nНажмите «＋ Подключение»"));
-        empty.set_wrap(true);
-        empty.set_margin_top(18);
-        empty.set_margin_bottom(18);
-        empty.add_css_class("dim-label");
-        ui.profiles.append(&empty);
-        return;
-    }
-    let query = ui.profile_search.text();
-    let mut shown = 0;
-    for (environment, group) in quick_switcher::filter_profiles(&profiles, &query) {
-        shown += group.len();
-        let label = environment.label();
-        // A search shows every match regardless of collapsed groups.
-        let collapsed =
-            query.trim().is_empty() && ui.collapsed_environments.borrow().contains(label);
-        ui.profiles
-            .append(&profile_group_header(ui, label, group.len(), collapsed));
-        if !collapsed {
-            for profile in group {
-                ui.profiles.append(&profile_row(ui, profile));
-            }
-        }
-    }
-    if shown == 0 {
-        let empty = gtk::Label::new(Some("Ничего не найдено"));
-        empty.set_margin_top(18);
-        empty.add_css_class("dim-label");
-        ui.profiles.append(&empty);
-    }
-}
-
-fn profile_group_header(
-    ui: &Rc<Ui>,
-    label: &'static str,
-    count: usize,
-    collapsed: bool,
-) -> gtk::Button {
-    let content = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-    let arrow = gtk::Image::from_icon_name(if collapsed {
-        "pan-end-symbolic"
-    } else {
-        "pan-down-symbolic"
-    });
-    arrow.set_pixel_size(12);
-    content.append(&arrow);
-    let title = gtk::Label::new(Some(label));
-    title.set_xalign(0.0);
-    title.set_hexpand(true);
-    content.append(&title);
-    content.append(&gtk::Label::new(Some(&count.to_string())));
-    let header = gtk::Button::new();
-    header.set_child(Some(&content));
-    header.add_css_class("flat");
-    header.add_css_class("connection-group-header");
-    header.set_tooltip_text(Some(if collapsed {
-        "Развернуть группу"
-    } else {
-        "Свернуть группу"
-    }));
-    let weak = Rc::downgrade(ui);
-    header.connect_clicked(move |_| {
-        if let Some(ui) = weak.upgrade() {
-            {
-                let mut collapsed = ui.collapsed_environments.borrow_mut();
-                if !collapsed.remove(label) {
-                    collapsed.insert(label);
-                }
-            }
-            refresh_profiles(&ui);
-        }
-    });
-    header
-}
-
-fn profile_row_icon(name: &str, size: i32) -> gtk::Image {
-    let icon = penpot_icon_image(name);
-    icon.remove_css_class("penpot-icon");
-    icon.set_pixel_size(size);
-    icon.set_size_request(size, size);
-    icon
+    tree_view::schedule(ui);
 }
 
 /// Copies the profile with its stored password and opens the copy for editing.
@@ -1424,197 +1454,20 @@ fn duplicate_profile(ui: &Rc<Ui>, profile: &ConnectionProfile) {
     }
 }
 
-/// Single click focuses an open connection; double click or Enter opens a closed one.
+/// Asks for the database of an open connection; opens a closed one.
 fn activate_profile_row(ui: &Rc<Ui>, profile: &ConnectionProfile) {
     if is_profile_connected(ui, &profile.id) {
         select_connection_database(ui, profile);
-    } else if !matches!(
+        return;
+    }
+    // A connection already on its way becomes an explicit one.
+    catalog_tree::take_quiet(ui, &profile.id);
+    if !matches!(
         ui.profile_status.borrow().get(&profile.id),
         Some(ProfileStatus::Connecting)
     ) {
         connect_profile(ui, profile.clone());
     }
-}
-
-fn profile_row(ui: &Rc<Ui>, profile: &ConnectionProfile) -> gtk::Box {
-    let card = gtk::Box::new(gtk::Orientation::Vertical, 0);
-    card.add_css_class("connection-row");
-    card.add_css_class(profile_color_class(&profile.color));
-    card.set_focusable(true);
-    let database = if profile.database.trim().is_empty() {
-        String::new()
-    } else {
-        format!(" · {}", profile.database)
-    };
-    card.set_tooltip_text(Some(&format!(
-        "{} · {}:{}{database}",
-        profile.kind.label(),
-        profile.host,
-        profile.port
-    )));
-    if ui
-        .current_profile
-        .borrow()
-        .as_ref()
-        .is_some_and(|current| current.id == profile.id)
-    {
-        card.add_css_class("connection-row-active");
-    }
-    let top = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-    top.add_css_class("connection-row-line");
-    let default_brand = match profile.kind {
-        DatabaseKind::PostgreSql => "postgresql",
-        DatabaseKind::MySql => "mysql",
-        DatabaseKind::MariaDb => "mariadb",
-    };
-    let brand = profile_row_icon(
-        ui.server_icons
-            .borrow()
-            .get(&profile_session_key(profile))
-            .copied()
-            .unwrap_or(default_brand),
-        16,
-    );
-    top.append(&brand);
-    let name = gtk::Label::new(Some(&profile.name));
-    name.set_xalign(0.0);
-    name.set_hexpand(true);
-    name.set_ellipsize(gtk::pango::EllipsizeMode::End);
-    name.add_css_class("connection-name");
-    top.append(&name);
-    let profile_state = ui.profile_status.borrow().get(&profile.id).cloned();
-    if matches!(profile_state, Some(ProfileStatus::Broken)) {
-        let broken = gtk::Image::from_icon_name("network-offline-symbolic");
-        broken.set_tooltip_text(Some("Соединение потеряно"));
-        top.append(&broken);
-    }
-    let is_connected = matches!(
-        profile_state.as_ref(),
-        Some(ProfileStatus::Connected | ProfileStatus::Broken)
-    );
-    let is_connecting = matches!(profile_state.as_ref(), Some(ProfileStatus::Connecting));
-    let edit = gtk::Button::new();
-    let edit_icon = profile_row_icon("edit", 18);
-    edit.set_child(Some(&edit_icon));
-    set_penpot_icon_hover(&edit, &edit_icon, "edit");
-    edit.add_css_class("flat");
-    edit.add_css_class("connection-action");
-    edit.add_css_class("connection-hover-action");
-    edit.set_tooltip_text(Some("Изменить подключение"));
-    let weak = Rc::downgrade(ui);
-    let saved = profile.clone();
-    edit.connect_clicked(move |_| {
-        if let Some(ui) = weak.upgrade() {
-            let after_unlock = ui.clone();
-            let profile = saved.clone();
-            ensure_vault_unlocked(&ui, move || {
-                show_connection_form(&after_unlock, Some(profile))
-            });
-        }
-    });
-    shortcuts::button(&card, &edit, "<Alt>e");
-    top.append(&edit);
-    let actions = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-    actions.add_css_class("connection-hover-action");
-    backup_ui::install(ui, &card, &actions, profile);
-    top.append(&actions);
-    if is_connected {
-        let disconnect = gtk::Button::new();
-        disconnect.set_child(Some(&profile_row_icon("status-connected", 18)));
-        disconnect.add_css_class("flat");
-        disconnect.add_css_class("connection-action");
-        disconnect.add_css_class("connected-action");
-        disconnect.set_tooltip_text(Some("Отключить"));
-        let weak = Rc::downgrade(ui);
-        let profile_id = profile.id.clone();
-        disconnect.connect_clicked(move |_| {
-            if let Some(ui) = weak.upgrade() {
-                close_profile_sessions(&ui, &profile_id);
-            }
-        });
-        shortcuts::button(&card, &disconnect, "<Alt>Return");
-        top.append(&disconnect);
-    } else {
-        let connect = gtk::Button::new();
-        let connect_icon = profile_row_icon("status-idle", 18);
-        connect.set_child(Some(&connect_icon));
-        set_penpot_icon_hover(&connect, &connect_icon, "status-idle");
-        connect.add_css_class("flat");
-        connect.add_css_class("connection-action");
-        if is_connecting {
-            connect.set_tooltip_text(Some("Подключение..."));
-            connect.set_sensitive(false);
-            let spinner = adw::Spinner::new();
-            spinner.set_size_request(18, 18);
-            connect.set_child(Some(&spinner));
-        } else {
-            connect.add_css_class("connection-hover-action");
-            connect.set_tooltip_text(Some("Подключить"));
-        }
-        let weak = Rc::downgrade(ui);
-        let saved = profile.clone();
-        connect.connect_clicked(move |_| {
-            if let Some(ui) = weak.upgrade() {
-                connect_profile(&ui, saved.clone());
-            }
-        });
-        shortcuts::button(&card, &connect, "<Alt>Return");
-        top.append(&connect);
-    }
-    card.append(&top);
-    if let Some(state) = profile_state.as_ref() {
-        let status = match state {
-            ProfileStatus::Verified => {
-                Some(("Проверка подключения успешна".to_owned(), "status-success"))
-            }
-            ProfileStatus::Error(error) => Some((format!("Ошибка: {error}"), "status-error")),
-            ProfileStatus::Connecting | ProfileStatus::Connected | ProfileStatus::Broken => None,
-        };
-        if let Some((text, style)) = status {
-            let status = gtk::Label::new(Some(&text));
-            status.set_xalign(0.0);
-            status.set_wrap(true);
-            status.add_css_class("connection-status");
-            status.add_css_class(style);
-            if matches!(state, ProfileStatus::Error(_)) {
-                card.append(&dialogs::copyable_label(&status));
-            } else {
-                card.append(&status);
-            }
-        }
-    }
-    let click = gtk::GestureClick::new();
-    click.set_button(1);
-    let weak = Rc::downgrade(ui);
-    let saved = profile.clone();
-    click.connect_released(move |_, presses, _, _| {
-        let Some(ui) = weak.upgrade() else { return };
-        let connected = is_profile_connected(&ui, &saved.id);
-        if (connected && presses == 1) || (!connected && presses == 2) {
-            activate_profile_row(&ui, &saved);
-        }
-    });
-    top.add_controller(click);
-    let keys = gtk::EventControllerKey::new();
-    let weak = Rc::downgrade(ui);
-    let saved = profile.clone();
-    keys.connect_key_pressed(move |_, key, _, state| {
-        let plain = !state.intersects(
-            gtk::gdk::ModifierType::CONTROL_MASK
-                | gtk::gdk::ModifierType::ALT_MASK
-                | gtk::gdk::ModifierType::SHIFT_MASK,
-        );
-        if plain
-            && matches!(key, gtk::gdk::Key::Return | gtk::gdk::Key::KP_Enter)
-            && let Some(ui) = weak.upgrade()
-        {
-            activate_profile_row(&ui, &saved);
-            return gtk::glib::Propagation::Stop;
-        }
-        gtk::glib::Propagation::Proceed
-    });
-    card.add_controller(keys);
-    card
 }
 
 fn is_profile_connected(ui: &Ui, profile_id: &str) -> bool {
@@ -4042,7 +3895,7 @@ fn close_session(ui: &Rc<Ui>, session_key: &str) {
         }
     }
     ui.session_tabs.set_visible(ui.session_tabs.n_pages() > 0);
-    ui.sessions.borrow_mut().remove(session_key);
+    let closed = ui.sessions.borrow_mut().remove(session_key);
     ui.broken_sessions.borrow_mut().remove(session_key);
     let was_recovering = ui
         .reconnect_actions
@@ -4050,7 +3903,9 @@ fn close_session(ui: &Rc<Ui>, session_key: &str) {
         .remove(session_key)
         .is_some();
     ui.server_icons.borrow_mut().remove(session_key);
-    catalog_tree::forget(ui, session_key);
+    if let Some((profile, _)) = &closed {
+        catalog_tree::forget(ui, profile);
+    }
     quick_switcher::session_closed(ui, session_key);
     if let Some(profile_id) = profile_id.as_ref()
         && !ui
@@ -4126,18 +3981,10 @@ fn close_session(ui: &Rc<Ui>, session_key: &str) {
         ui.connection_block.set(None);
         ui.table_tabs.set_visible(false);
         ui.empty_session.set_visible(false);
-        // Drop the closed connection's tree: its rows hold the old pool.
-        clear_box(&ui.objects);
-        ui.object_search_branches.borrow_mut().clear();
-        ui.table_list_items.borrow_mut().clear();
-        ui.selected_table_button.borrow_mut().take();
-        ui.table_filter.set_visible(false);
-        ui.objects_available.set(false);
-        set_tables_nav_sensitive(ui, false);
-        show_sidebar(ui, "connections");
         ui.landing.set_visible(true);
         ui.active.set_text("Нет активного подключения");
         refresh_profiles(ui);
+        catalog_tree::render(ui);
         return;
     }
     if !was_active {
@@ -4163,16 +4010,7 @@ fn close_session(ui: &Rc<Ui>, session_key: &str) {
 }
 
 fn close_profile_sessions(ui: &Rc<Ui>, profile_id: &str) {
-    ui.connect_requests.borrow_mut().retain(|key, _| {
-        serde_json::from_str::<serde_json::Value>(key)
-            .ok()
-            .and_then(|v| v.get(0).and_then(|id| id.as_str()).map(str::to_owned))
-            .as_deref()
-            != Some(profile_id)
-    });
-    ui.pending_database_opens
-        .borrow_mut()
-        .retain(|key| ui.connect_requests.borrow().contains_key(key));
+    catalog_tree::cancel_opens(ui, profile_id);
     let keys = ui
         .sessions
         .borrow()
@@ -4333,6 +4171,7 @@ fn select_session(ui: &Rc<Ui>, session_key: &str) {
         return;
     };
     *ui.desired_database_session.borrow_mut() = Some(session_key.to_owned());
+    let first_activation = catalog_tree::take_background(ui, session_key);
     let changed = ui
         .current_profile
         .borrow()
@@ -4340,6 +4179,7 @@ fn select_session(ui: &Rc<Ui>, session_key: &str) {
         .is_none_or(|current| profile_session_key(current) != session_key);
     *ui.current_profile.borrow_mut() = Some(profile.clone());
     *ui.pool.borrow_mut() = Some(pool);
+    catalog_tree::selected(ui, &profile);
     tab_strip::refresh(ui);
     let group = workspace_ui::active(ui, session_key);
     if let Some(index) = session_page_index(ui, &group) {
@@ -4386,14 +4226,12 @@ fn select_session(ui: &Rc<Ui>, session_key: &str) {
     activate_session_table(ui, session_key);
     namespace_ui::sync(ui);
     refresh_profiles(ui);
-    if changed {
-        ui.objects_available.set(false);
-        set_tables_nav_sensitive(ui, false);
-        clear_box(&ui.objects);
-        ui.object_search_branches.borrow_mut().clear();
-        if !quick_switcher::defer_catalog(ui) {
-            show_table_catalog(ui);
-        }
+    if changed && !quick_switcher::defer_catalog(ui) {
+        show_table_catalog(ui);
+    }
+    if first_activation && !profile.database.trim().is_empty() {
+        ensure_session_table_tabs(ui, session_key);
+        sql_history_ui::restore_drafts(ui, &profile);
     }
 }
 
@@ -4500,6 +4338,17 @@ fn open_schema_group(ui: &Rc<Ui>, profile: &ConnectionProfile, schema: &str) {
     namespace_ui::sync(ui);
 }
 
+/// Double click on a schema row: its database may not be the selected one.
+fn open_schema_in_tree(ui: &Rc<Ui>, profile: &ConnectionProfile, schema: &str) {
+    let session = profile_session_key(profile);
+    if !ui.sessions.borrow().contains_key(&session) {
+        ui.status.set_text("База отключена. Раскройте её заново.");
+        return;
+    }
+    select_session(ui, &session);
+    open_schema_group(ui, profile, schema);
+}
+
 /// MySQL/MariaDB keep one session per database: connect `database` on demand,
 /// open its workspace group and run `action` with the new session key.
 fn with_mysql_database(
@@ -4578,29 +4427,12 @@ fn select_table_button(ui: &Ui, key: &str) {
     let mut selected = None;
     for (button, _) in ui.table_list_items.borrow().iter() {
         button.remove_css_class("table-nav-item-selected");
-        if button.tooltip_text().as_deref() == Some(key) {
+        if button.widget_name() == key {
             button.add_css_class("table-nav-item-selected");
             selected = Some(button.clone());
         }
     }
     *ui.selected_table_button.borrow_mut() = selected;
-}
-
-fn select_schema_button(ui: &Ui, selected: &gtk::Button) {
-    fn clear(widget: &gtk::Widget) {
-        widget.remove_css_class("schema-tree-row-active");
-        let mut child = widget.first_child();
-        while let Some(widget) = child {
-            child = widget.next_sibling();
-            clear(&widget);
-        }
-    }
-    clear(ui.objects.upcast_ref());
-    selected.add_css_class("schema-tree-row-active");
-}
-
-fn apply_table_list_filter(ui: &Ui) {
-    object_search::apply(ui);
 }
 
 fn install_table_context_menu(
@@ -4746,17 +4578,31 @@ fn install_table_context_menu(
         actions.append(&export_all);
 
         popover.set_child(Some(&actions));
-        popover.set_parent(&anchor_widget);
-        popover.set_pointing_to(Some(&gtk::gdk::Rectangle::new(
-            x.round() as i32,
-            y.round() as i32,
-            1,
-            1,
-        )));
-        popover.connect_closed(|popover| popover.unparent());
+        attach_tree_popover(&ui, &popover, &anchor_widget, x, y);
         popover.popup();
     });
     anchor.add_controller(gesture);
+}
+
+/// The row may be drawn again while its menu is open, so the panel owns the menu.
+fn attach_tree_popover(
+    ui: &Ui,
+    popover: &gtk::Popover,
+    row: &impl IsA<gtk::Widget>,
+    x: f64,
+    y: f64,
+) {
+    let point = row
+        .compute_point(&ui.sidebar, &gtk::graphene::Point::new(x as f32, y as f32))
+        .unwrap_or_else(gtk::graphene::Point::zero);
+    popover.set_parent(&ui.sidebar);
+    popover.set_pointing_to(Some(&gtk::gdk::Rectangle::new(
+        point.x().round() as i32,
+        point.y().round() as i32,
+        1,
+        1,
+    )));
+    popover.connect_closed(|popover| popover.unparent());
 }
 
 fn context_menu_action(icon_name: &str, title: &str) -> gtk::Button {
@@ -4774,26 +4620,6 @@ fn context_menu_action(icon_name: &str, title: &str) -> gtk::Button {
     row.append(&label);
     button.set_child(Some(&row));
     button
-}
-
-fn show_sidebar(ui: &Ui, page: &str) {
-    ui.sidebar_toggle.set_active(true);
-    ui.sidebar_stack.set_visible_child_name(page);
-    if page == "connections" {
-        ui.connections_nav.add_css_class("sidebar-nav-active");
-        ui.tables_nav.remove_css_class("sidebar-nav-active");
-    } else {
-        ui.tables_nav.add_css_class("sidebar-nav-active");
-        ui.connections_nav.remove_css_class("sidebar-nav-active");
-    }
-    update_navigation_rail_icon(&ui.connections_nav, "database");
-    update_navigation_rail_icon(&ui.tables_nav, "tables");
-}
-
-/// Кнопка "Таблицы" всегда активна; без каталога раздел показывает подсказку.
-fn set_tables_nav_sensitive(ui: &Ui, available: bool) {
-    ui.tables_hint.set_visible(!available);
-    update_navigation_rail_icon(&ui.tables_nav, "tables");
 }
 
 fn show_delete_profile_dialog(ui: &Rc<Ui>, profile_id: &str, profile_name: &str) {
@@ -5683,7 +5509,6 @@ fn show_connection_form(ui: &Rc<Ui>, existing: Option<ConnectionProfile>) {
                 dialog_save.close();
             }
             Some(Err(error)) => {
-                ui.objects.set_sensitive(true);
                 ui.status.set_text(&error);
                 show_error_dialog(&ui, "Не удалось сохранить подключение", &error);
             }
@@ -5827,6 +5652,7 @@ fn add_escape_to_window(window: &adw::Window) {
 }
 
 fn connect_profile(ui: &Rc<Ui>, profile: ConnectionProfile) {
+    catalog_tree::take_quiet(ui, &profile.id);
     let ui_after_unlock = ui.clone();
     ensure_vault_unlocked(ui, move || {
         connect_profile_unlocked(&ui_after_unlock, profile)
@@ -6019,34 +5845,15 @@ fn show_table_catalog(ui: &Rc<Ui>) {
     };
     namespace_ui::refresh(ui);
     ui.status.set_text("Загружаю таблицы и представления…");
-    if matches!(profile.kind, DatabaseKind::PostgreSql) {
-        catalog_tree::prepare(ui, &profile);
-    } else {
-        ui.objects.set_sensitive(false);
-        clear_box(&ui.objects);
-        ui.object_search_branches.borrow_mut().clear();
-        ui.objects.append(&loading_row("Загружаю таблицы…"));
-        ui.table_list_items.borrow_mut().clear();
-        ui.selected_table_button.borrow_mut().take();
-    }
+    let request = catalog_tree::begin_request(ui, &profile);
+    catalog_tree::prepare(ui, &profile);
     let generation = ui.connection_generation.get();
     let view_generation = ui.view_generation.get().wrapping_add(1);
     ui.view_generation.set(view_generation);
     let sender = ui.sender.clone();
     let runtime = ui.runtime.clone();
     let session_key = profile_session_key(&profile);
-    // A MySQL database opened from the server tree keeps listing the saved scope.
-    let mut catalog_scope = profile.clone();
-    if !matches!(profile.kind, DatabaseKind::PostgreSql) {
-        if let Some(saved) = ui
-            .store
-            .borrow()
-            .as_ref()
-            .and_then(|store| store.profiles.iter().find(|p| p.id == profile.id))
-        {
-            catalog_scope.database = saved.database.clone();
-        }
-    }
+    let catalog_scope = catalog_tree::scope(ui, &profile);
     let include_system = show_system_schemas(ui);
     let guard = ui.activity.start();
     runtime.spawn(async move {
@@ -6058,6 +5865,7 @@ fn show_table_catalog(ui: &Rc<Ui>) {
             Event::DatabasesLoaded(
                 generation,
                 view_generation,
+                request,
                 report_lost(&pool, &sender, &session_key, result).await,
             )
         } else {
@@ -6067,6 +5875,7 @@ fn show_table_catalog(ui: &Rc<Ui>) {
             Event::TablesLoaded(
                 generation,
                 view_generation,
+                request,
                 report_lost(&pool, &sender, &session_key, result).await,
             )
         };
@@ -6155,231 +5964,6 @@ fn with_database_session(
     });
 }
 
-fn append_schema_tree(
-    ui: &Rc<Ui>,
-    parent: &gtk::Box,
-    profile: &ConnectionProfile,
-    catalog: TableCatalog,
-) {
-    let session_key = profile_session_key(profile);
-    let truncated = catalog.truncated;
-    let schemas = catalog.schemas;
-    let preferred_schema = schemas
-        .iter()
-        .find(|schema| !schema.starts_with("pg_") && *schema != "information_schema")
-        .cloned();
-    let mut objects_by_schema = catalog.objects.into_iter().fold(
-        HashMap::<String, Vec<DbObject>>::new(),
-        |mut grouped, object| {
-            grouped
-                .entry(object.schema.clone())
-                .or_default()
-                .push(object);
-            grouped
-        },
-    );
-    let database_group = !matches!(profile.kind, DatabaseKind::PostgreSql);
-    for schema in schemas {
-        let children = gtk::Box::new(gtk::Orientation::Vertical, 0);
-        children.set_margin_start(24);
-        let expanded = ui
-            .catalog_tree
-            .borrow()
-            .schema_expanded
-            .get(&(session_key.clone(), schema.clone()))
-            .copied()
-            .unwrap_or(if database_group {
-                if profile.database.is_empty() {
-                    preferred_schema.as_deref() == Some(schema.as_str())
-                } else {
-                    schema == profile.database
-                }
-            } else {
-                schema == "public" || preferred_schema.as_deref() == Some(schema.as_str())
-            });
-        children.set_visible(expanded);
-        let disclosure = gtk::Label::new(Some(if expanded { "▾" } else { "▸" }));
-        disclosure.set_width_chars(2);
-        let open_icon = if database_group {
-            "database-open"
-        } else {
-            "folder-open"
-        };
-        let closed_icon = if database_group {
-            "database-closed"
-        } else {
-            "folder-closed"
-        };
-        let folder = penpot_icon_image(if expanded { open_icon } else { closed_icon });
-        folder.remove_css_class("penpot-icon");
-        folder.set_pixel_size(16);
-        folder.set_size_request(16, 16);
-        let label = gtk::Label::new(Some(&schema));
-        label.set_xalign(0.0);
-        label.set_hexpand(true);
-        let row = gtk::Box::new(gtk::Orientation::Horizontal, 5);
-        row.append(&disclosure);
-        row.append(&folder);
-        row.append(&label);
-        let schema_button = gtk::Button::new();
-        schema_button.set_child(Some(&row));
-        schema_button.set_halign(gtk::Align::Fill);
-        schema_button.add_css_class("flat");
-        schema_button.add_css_class("schema-tree-row");
-        schema_button.set_hexpand(true);
-        if database_group {
-            schema_button.set_tooltip_text(Some(&format!("Открыть базу {schema}")));
-            if schema == profile.database {
-                schema_button.add_css_class("schema-tree-row-active");
-            }
-        } else {
-            schema_button.set_tooltip_text(Some(&format!("{}: {}", profile.database, schema)));
-        }
-        let user_expanded = Rc::new(Cell::new(expanded));
-        let expanded_for_toggle = user_expanded.clone();
-        let children_for_toggle = children.clone();
-        let disclosure_for_toggle = disclosure.clone();
-        let folder_for_toggle = folder.clone();
-        let weak = Rc::downgrade(ui);
-        let selected_schema_button = schema_button.downgrade();
-        let schema_identity = (session_key.clone(), schema.clone());
-        let profile_for_group = profile.clone();
-        // A MySQL/MariaDB database is its own session, so its group belongs to that database.
-        let group_profile = if database_group {
-            let mut group_profile = profile.clone();
-            group_profile.database = schema.clone();
-            group_profile
-        } else {
-            profile.clone()
-        };
-        let open_requested = Rc::new(Cell::new(false));
-        schema_button.connect_clicked(move |_| {
-            let group_active = weak.upgrade().is_some_and(|ui| {
-                let key = workspace_ui::key(&group_profile, Some(schema_identity.1.as_str()));
-                ui.workspace_groups.borrow().contains_key(&key)
-                    && workspace_ui::is_active(&ui, &key)
-            });
-            // First click on an inactive schema opens it; later clicks toggle,
-            // even when opening the group did not succeed.
-            let expanded =
-                (!group_active && !open_requested.replace(true)) || !expanded_for_toggle.get();
-            expanded_for_toggle.set(expanded);
-            children_for_toggle.set_visible(expanded);
-            disclosure_for_toggle.set_text(if expanded { "▾" } else { "▸" });
-            set_penpot_icon(
-                &folder_for_toggle,
-                if expanded { open_icon } else { closed_icon },
-                false,
-            );
-            if let Some(ui) = weak.upgrade() {
-                ui.catalog_tree
-                    .borrow_mut()
-                    .schema_expanded
-                    .insert(schema_identity.clone(), expanded);
-                if let Some(button) = selected_schema_button.upgrade() {
-                    select_schema_button(&ui, &button);
-                }
-                if !group_active {
-                    open_schema_group(&ui, &profile_for_group, &schema_identity.1);
-                }
-                apply_table_list_filter(&ui);
-            }
-        });
-        let sql_button = tree_sql_button(&if database_group {
-            schema.clone()
-        } else {
-            format!("{}.{}", profile.database, schema)
-        });
-        let weak = Rc::downgrade(ui);
-        let profile_for_sql = profile.clone();
-        let schema_for_sql = schema.clone();
-        sql_button.connect_clicked(move |_| {
-            if let Some(ui) = weak.upgrade() {
-                open_sql_in_schema(&ui, &profile_for_sql, &schema_for_sql);
-            }
-        });
-        let line = tree_line(&schema_button, &sql_button);
-        parent.append(&line);
-        ui.object_search_branches
-            .borrow_mut()
-            .push(object_search::Branch {
-                name: schema.clone(),
-                line,
-                children: children.clone(),
-                disclosure: disclosure.clone(),
-                icon: folder.clone(),
-                open_icon,
-                closed_icon,
-                expanded: user_expanded,
-            });
-        if let Some(objects) = objects_by_schema.remove(&schema) {
-            for object in objects {
-                let button = table_object_button(&object);
-                button.add_css_class("table-nav-item");
-                let table_key = format!("{}:{}.{}", session_key, object.schema, object.name);
-                button.set_tooltip_text(Some(&table_key));
-                if ui
-                    .current_profile
-                    .borrow()
-                    .as_ref()
-                    .is_some_and(|p| profile_session_key(p) == session_key)
-                    && ui
-                        .active_table_by_session
-                        .borrow()
-                        .get(&workspace_ui::active(ui, &session_key))
-                        .is_some_and(|active| active == &table_key)
-                {
-                    button.add_css_class("table-nav-item-selected");
-                    *ui.selected_table_button.borrow_mut() = Some(button.clone());
-                }
-                let weak = Rc::downgrade(ui);
-                let selected = object.clone();
-                let profile_for_menu = profile.clone();
-                let table_key_for_menu = table_key.clone();
-                install_table_context_menu(
-                    ui,
-                    &button,
-                    profile_for_menu,
-                    selected.clone(),
-                    table_key_for_menu,
-                );
-                let source_session = session_key.clone();
-                button.connect_clicked(move |_| {
-                    if let Some(ui) = weak.upgrade() {
-                        if !ui.sessions.borrow().contains_key(&source_session) {
-                            ui.status.set_text("База отключена. Раскройте её заново.");
-                            return;
-                        }
-                        if ui
-                            .current_profile
-                            .borrow()
-                            .as_ref()
-                            .is_none_or(|p| profile_session_key(p) != source_session)
-                        {
-                            select_session(&ui, &source_session);
-                        }
-                        select_table_button(&ui, &table_key);
-                        open_table(&ui, selected.clone(), false);
-                    }
-                });
-                children.append(&button);
-                ui.table_list_items.borrow_mut().push((button, object));
-            }
-        }
-        if children.first_child().is_none() {
-            let empty = gtk::Label::new(Some(if truncated {
-                "Объекты не загружены: лимит каталога"
-            } else {
-                "Нет таблиц и представлений"
-            }));
-            empty.set_xalign(0.0);
-            empty.add_css_class("dim-label");
-            children.append(&empty);
-        }
-        parent.append(&children);
-    }
-}
-
 fn session_profile_id(ui: &Ui, session_key: &str) -> Option<String> {
     ui.sessions
         .borrow()
@@ -6431,14 +6015,8 @@ fn mark_connection_lost(ui: &Rc<Ui>, session_key: &str, source: &DbPool) {
         refresh_profiles(ui);
     }
     sync_broken_tab_icons(ui);
-    refresh_tree_if_visible(ui);
+    catalog_tree::render(ui);
     show_connection_banner(ui, &profile_id);
-}
-
-fn refresh_tree_if_visible(ui: &Rc<Ui>) {
-    if ui.sidebar_stack.visible_child_name().as_deref() == Some("tables") {
-        catalog_tree::render(ui);
-    }
 }
 
 fn show_connection_banner(ui: &Rc<Ui>, profile_id: &str) {
@@ -6821,7 +6399,8 @@ fn reconnect_finished(
         refresh_profiles(ui);
     }
     sync_broken_tab_icons(ui);
-    refresh_tree_if_visible(ui);
+    catalog_tree::render(ui);
+    catalog_tree::retry_failed(ui, profile_id);
     ui.status.set_text("Соединение восстановлено");
     let has_retry = ui
         .pending_retry
@@ -7014,6 +6593,15 @@ async fn report_lost<T>(
     result.map_err(String::from)
 }
 
+fn detect_server_icon(ui: &Ui, session_key: String, pool: DbPool) {
+    let sender = ui.sender.clone();
+    ui.runtime.spawn(async move {
+        if let Ok(icon) = pool.server_icon().await {
+            let _ = sender.send(Event::ServerIcon(session_key, icon));
+        }
+    });
+}
+
 fn loading_row(text: &str) -> gtk::Box {
     let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     let spinner = adw::Spinner::new();
@@ -7024,19 +6612,6 @@ fn loading_row(text: &str) -> gtk::Box {
     row.append(&spinner);
     row.append(&label);
     row
-}
-
-/// Hides every loading spinner under `widget` after a load failed.
-fn stop_loading_spinners(widget: &impl IsA<gtk::Widget>) {
-    let mut child = widget.first_child();
-    while let Some(current) = child {
-        if let Some(spinner) = current.downcast_ref::<adw::Spinner>() {
-            spinner.set_visible(false);
-        } else {
-            stop_loading_spinners(&current);
-        }
-        child = current.next_sibling();
-    }
 }
 
 fn set_table_spinner(ui: &Ui, table_key: &str, visible: bool) {
@@ -7066,7 +6641,11 @@ fn handle_event(ui: &Rc<Ui>, event: Event) {
         }
         Event::VaultAutoUnlock(result) => storage_ui::auto_unlock_finished(ui, result),
         Event::KeyringChanged(enabled, result) => storage_ui::keyring_finished(ui, enabled, result),
+        Event::KeyMoved(provider, result) => storage_ui::key_moved(ui, provider, result),
+        Event::OldKeyForgotten(result) => storage_ui::old_key_forgotten(ui, result),
+        Event::GopassDetached(id, result) => storage_ui::gopass_detached(ui, &id, result),
         Event::GopassImported(result) => storage_ui::import_finished(ui, result),
+        Event::ConnectionsExported(result) => connection_transfer_ui::exported(ui, result),
 
         Event::Tested(test_generation, connection_generation, result) => {
             if test_generation != ui.test_generation.get()
@@ -7090,10 +6669,22 @@ fn handle_event(ui: &Rc<Ui>, event: Event) {
             }
             ui.connect_requests.borrow_mut().remove(&session_key);
             let navigated = ui.pending_database_opens.borrow_mut().remove(&session_key);
+            let quiet = catalog_tree::take_quiet(ui, &profile.id) && !navigated;
+            if quiet
+                && ui.current_profile.borrow().is_some()
+                && !ui.sessions.borrow().contains_key(&session_key)
+            {
+                catalog_tree::attach_quietly(ui, profile, result);
+                return;
+            }
             if navigated
                 && ui.desired_database_session.borrow().as_deref() != Some(session_key.as_str())
             {
-                return; // A later selection owns the screen; discard this unused pool.
+                // A later selection owns the screen. Keep the pool only for a waiting tree node.
+                if catalog_tree::is_loading(ui, &profile) {
+                    catalog_tree::attach(ui, profile, result);
+                }
+                return;
             }
             match result {
                 Ok(pool) => {
@@ -7114,30 +6705,23 @@ fn handle_event(ui: &Rc<Ui>, event: Event) {
                     ui.status.set_text("Подключено; загружаю таблицы…");
                     ui.landing.set_visible(false);
                     ui.empty_session.set_visible(true);
-                    ui.table_filter.set_visible(false);
-                    ui.table_list_items.borrow_mut().clear();
                     ui.active_header.set_visible(false);
                     ui.table_tabs.set_visible(false);
-                    set_tables_nav_sensitive(ui, true);
-                    ui.objects_available.set(true);
-                    clear_box(&ui.objects);
-                    ui.object_search_branches.borrow_mut().clear();
-                    ui.objects.append(&loading_row("Загружаю таблицы…"));
-                    show_sidebar(ui, "tables");
                     *ui.current_profile.borrow_mut() = Some(profile.clone());
                     *ui.pool.borrow_mut() = Some(pool.clone());
                     tab_strip::refresh(ui);
                     ui.sessions
                         .borrow_mut()
                         .insert(session_key.clone(), (profile.clone(), pool.clone()));
-                    let detected_pool = pool.clone();
-                    let detected_key = session_key.clone();
-                    let sender = ui.sender.clone();
-                    ui.runtime.spawn(async move {
-                        if let Ok(icon) = detected_pool.server_icon().await {
-                            let _ = sender.send(Event::ServerIcon(detected_key, icon));
-                        }
-                    });
+                    catalog_tree::selected(ui, &profile);
+                    catalog_tree::set_expanded(ui, &catalog_tree::profile_key(&profile), true);
+                    if matches!(profile.kind, DatabaseKind::PostgreSql)
+                        && !profile.database.is_empty()
+                        && !navigated
+                    {
+                        catalog_tree::load_databases(ui, &profile, pool.clone());
+                    }
+                    detect_server_icon(ui, session_key.clone(), pool.clone());
                     if !profile.database.trim().is_empty() {
                         ensure_session_table_tabs(ui, &session_key);
                     }
@@ -7201,40 +6785,43 @@ fn handle_event(ui: &Rc<Ui>, event: Event) {
                         ui.landing.set_visible(true);
                         ui.active.set_text("Нет активного подключения");
                     }
-                    ui.objects.set_sensitive(true);
-                    stop_loading_spinners(&ui.objects);
                     ui.status.set_text(&error);
                     namespace_ui::sync(ui);
                     show_error_dialog(ui, "Ошибка подключения", &error);
+                    catalog_tree::failed(ui, &profile, error);
                 }
             }
         }
-        Event::DatabasesLoaded(generation, view_generation, result) => {
-            if generation != ui.connection_generation.get()
-                || view_generation != ui.view_generation.get()
-            {
-                return;
-            }
-            ui.objects.set_sensitive(true);
-            match result {
-                Ok(databases) => {
-                    let Some(profile) = ui.current_profile.borrow().clone() else {
-                        return;
-                    };
-                    quick_switcher::databases_loaded(ui, &profile, &databases);
-                    catalog_tree::databases_loaded(ui, &profile, databases);
-                }
-                Err(error) => {
-                    stop_loading_spinners(&ui.objects);
-                    ui.status.set_text(&error);
-                    show_error_dialog(ui, "Не удалось загрузить базы данных", &error);
-                }
-            }
+        Event::ServerDatabases(profile, result) => {
+            catalog_tree::server_databases(ui, &profile, result)
         }
-        Event::TablesLoaded(generation, view_generation, result) => {
+        Event::DatabasesLoaded(generation, view_generation, request, result) => {
+            let profile = request.profile;
+            if generation == ui.connection_generation.get()
+                && view_generation == ui.view_generation.get()
+            {
+                match &result {
+                    Ok(_) => ui
+                        .status
+                        .set_text("Раскройте базу данных, чтобы увидеть её схемы и таблицы"),
+                    Err(error) => show_error_dialog(ui, "Не удалось загрузить базы данных", error),
+                }
+            }
+            catalog_tree::server_databases(ui, &profile, result);
+        }
+        Event::BackgroundConnected(request, profile, result) => {
+            catalog_tree::connected(ui, &request, profile, result)
+        }
+        Event::CatalogLoaded(request, result) => catalog_tree::finished(ui, request, result),
+        Event::TreeDetails(node, request, result) => {
+            catalog_tree::details_loaded(ui, &node, request, result);
+        }
+        Event::TablesLoaded(generation, view_generation, request, result) => {
             if generation != ui.connection_generation.get()
                 || view_generation != ui.view_generation.get()
             {
+                // The user moved on, but the tree still shows this database.
+                catalog_tree::finished(ui, request, result);
                 return;
             }
             match result {
@@ -7245,43 +6832,8 @@ fn handle_event(ui: &Rc<Ui>, event: Event) {
                     let session_key = profile_session_key(&profile);
                     let table_count = catalog.objects.len();
                     quick_switcher::catalog_loaded(ui, &profile, &catalog);
-                    if matches!(profile.kind, DatabaseKind::PostgreSql) {
-                        catalog_tree::loaded(ui, &profile, catalog);
-                        activate_session_table(ui, &session_key);
-                        ui.status
-                            .set_text(&format!("Загружено объектов: {table_count}"));
-                        return;
-                    }
-                    let schemas = catalog.schemas.clone();
-                    ui.table_filter.set_visible(true);
-                    clear_box(&ui.objects);
-                    ui.object_search_branches.borrow_mut().clear();
-                    ui.table_list_items.borrow_mut().clear();
-                    ui.selected_table_button.borrow_mut().take();
-                    ui.objects_available.set(!schemas.is_empty());
-                    set_tables_nav_sensitive(ui, !schemas.is_empty());
-                    if !schemas.is_empty() {
-                        show_sidebar(ui, "tables");
-                    }
-                    if schemas.is_empty()
-                        && ui.sidebar_stack.visible_child_name().as_deref() == Some("tables")
-                    {
-                        show_sidebar(ui, "connections");
-                    }
-                    ui.objects.set_sensitive(true);
-                    let group_name =
-                        if matches!(profile.kind, DatabaseKind::MySql | DatabaseKind::MariaDb) {
-                            "БАЗЫ ДАННЫХ"
-                        } else {
-                            "СХЕМЫ"
-                        };
-                    ui.objects.append(&navigation_section(&format!(
-                        "{group_name} · {}",
-                        schemas.len()
-                    )));
                     let truncated = catalog.truncated;
-                    append_schema_tree(ui, &ui.objects, &profile, catalog);
-                    apply_table_list_filter(ui);
+                    catalog_tree::loaded(ui, &profile, catalog);
                     activate_session_table(ui, &session_key);
                     ui.status.set_text(&if truncated {
                         format!("Загружено объектов: {table_count}; показан лимит 1000")
@@ -7290,10 +6842,9 @@ fn handle_event(ui: &Rc<Ui>, event: Event) {
                     });
                 }
                 Err(error) => {
-                    ui.objects.set_sensitive(true);
-                    stop_loading_spinners(&ui.objects);
                     ui.status.set_text(&error);
                     show_error_dialog(ui, "Не удалось загрузить таблицы", &error);
+                    catalog_tree::failed(ui, &request.profile, error);
                 }
             }
         }
@@ -10502,29 +10053,33 @@ fn install_css() -> gtk::CssProvider {
     let provider = gtk::CssProvider::new();
     provider.load_from_data(
         "window { font-size: 13px; }\
-         .navigation-rail { padding: 10px 0; }\
-         .sidebar-nav-button { min-width: 28px; min-height: 28px; padding: 2px; border-radius: 8px; }\
          .sidebar-panel { padding: 10px 8px; }\
-         .add-connection-button { min-width: 28px; min-height: 28px; padding: 2px; border: 0; border-radius: 50%; background: transparent; box-shadow: none; }\
          .connection-action { min-width: 28px; min-height: 28px; padding: 2px; }\
          .penpot-icon { min-width: 28px; min-height: 28px; }\
          .grid-sort-button { min-width: 24px; min-height: 24px; padding: 2px 4px; margin: 0; border-radius: 4px; }\
          .grid-header-label { min-height: 0; padding: 3px 6px; margin: 0; }\
          .grid-column-resize-handle { min-width: 6px; background: transparent; }\
          .grid-column-resize-handle:hover { background: color-mix(in srgb, var(--accent-color) 22%, transparent); }\
-         .sidebar-title { margin: 0 0 2px; }\
          .connection-card { border-radius: 8px; padding: 7px 8px; margin: 1px 0; }\
          .connection-row { border-left: 3px solid transparent; border-radius: 4px 6px 6px 4px; padding: 0 2px 0 8px; margin: 0; }\
          .connection-row-line { min-height: 30px; }\
          .connection-row:hover { background: alpha(currentColor, 0.06); }\
-         .connection-row-active { background: alpha(currentColor, 0.10); }\
+         .connection-row-active { background: alpha(currentColor, 0.14); }\
          .connection-row:focus-visible { outline: 1px solid alpha(currentColor, 0.4); outline-offset: -1px; }\
          .connection-row .connection-name { font-size: 13px; }\
          .connection-row .connection-action { min-width: 24px; min-height: 24px; padding: 1px; }\
-         .connection-row menubutton > button { min-width: 24px; min-height: 24px; padding: 1px; }\
          .connection-row .connection-hover-action { opacity: 0; }\
          .connection-row:hover .connection-hover-action, .connection-row:focus-within .connection-hover-action { opacity: 1; }\
-         .connection-row .connection-status { margin: 0 4px 6px 22px; }\
+         .connection-branch .connection-status { margin: 0 4px 6px 22px; }\
+         .connection-branch { border-radius: 6px; margin-bottom: 2px; }\
+         .connection-tree-row { min-height: 30px; font-size: 13px; }\
+         .tree-toolbar button { min-width: 26px; min-height: 26px; padding: 2px; }\
+         .tree-toolbar > togglebutton, .tree-toolbar > button.toggle { padding: 2px 8px; }\
+         .tree-row-note { font-size: 10px; }\
+         .tree-hint { padding: 3px 6px; }\
+         .tree-leaf { padding: 2px 6px; min-height: 20px; }\
+         .tree-row-arrow { min-width: 16px; min-height: 20px; padding: 0 2px; }\
+         .status-dot { min-width: 7px; min-height: 7px; border-radius: 50%; border: 1px solid transparent; margin: 0 3px; }\
          .connection-group-header { min-height: 22px; padding: 0 6px; margin-top: 8px; font-size: 10px; font-weight: 700; opacity: 0.65; }\
          .active-connection-header { border-left-width: 4px; border-radius: 8px; padding: 8px 12px; }\
          .connection-details { font-size: 0.84em; }\
@@ -10573,23 +10128,7 @@ fn table_object_button(object: &DbObject) -> gtk::Button {
     let button = gtk::Button::new();
     let row = gtk::Box::new(gtk::Orientation::Horizontal, 5);
     row.set_halign(gtk::Align::Start);
-    let icon = if object.schema == "information_schema" {
-        let icon = penpot_icon_image("entity-list");
-        icon.remove_css_class("penpot-icon");
-        icon.set_pixel_size(16);
-        icon.set_size_request(16, 16);
-        icon
-    } else if object.kind == database::DbObjectKind::Table {
-        let icon = penpot_icon_image("entity-table");
-        icon.remove_css_class("penpot-icon");
-        icon.set_pixel_size(16);
-        icon.set_size_request(16, 16);
-        icon
-    } else {
-        let icon = gtk::Image::from_icon_name(object.kind.icon_name());
-        icon.set_pixel_size(16);
-        icon
-    };
+    let icon = icons::object((&object.kind).into());
     let label = gtk::Label::new(Some(&object.name));
     label.set_xalign(0.0);
     label.set_hexpand(true);
@@ -10600,37 +10139,6 @@ fn table_object_button(object: &DbObject) -> gtk::Button {
     button.set_halign(gtk::Align::Fill);
     button.add_css_class("flat");
     button
-}
-
-fn navigation_rail_button(icon_name: &'static str, label: &str) -> gtk::Button {
-    let button = gtk::Button::new();
-    let icon = penpot_icon_image(icon_name);
-    button.set_child(Some(&icon));
-    button.add_css_class("flat");
-    button.set_size_request(28, 28);
-    button.set_halign(gtk::Align::Center);
-    button.set_tooltip_text(Some(label));
-    button
-}
-
-fn update_navigation_rail_icon(button: &gtk::Button, icon_name: &'static str) {
-    let Some(image) = button
-        .child()
-        .and_then(|child| child.downcast::<gtk::Image>().ok())
-    else {
-        return;
-    };
-
-    let state = if !button.is_sensitive() {
-        "-inactive"
-    } else if button.has_css_class("sidebar-nav-active") {
-        "-active"
-    } else {
-        "-unselected"
-    };
-    set_penpot_icon(&image, &format!("{icon_name}{state}"), false);
-    image.set_pixel_size(28);
-    image.set_size_request(28, 28);
 }
 
 fn set_penpot_icon(image: &gtk::Image, name: &str, hovered: bool) {
@@ -10686,15 +10194,6 @@ fn set_penpot_icon_hover(widget: &impl IsA<gtk::Widget>, image: &gtk::Image, nam
         set_penpot_icon(&normal_image, name, false);
     });
     widget.add_controller(motion);
-}
-
-fn navigation_section(title: &str) -> gtk::Label {
-    let label = gtk::Label::new(Some(title));
-    label.set_xalign(0.0);
-    label.set_margin_top(8);
-    label.set_margin_bottom(2);
-    label.add_css_class("navigation-section");
-    label
 }
 
 fn clear_box(widget: &gtk::Box) {
@@ -10799,3 +10298,6 @@ mod namespace_app_tests;
 #[cfg(test)]
 #[path = "../tests/support/schema_open_app.rs"]
 mod schema_open_app_tests;
+#[cfg(test)]
+#[path = "../tests/support/storage_app.rs"]
+mod storage_app_tests;

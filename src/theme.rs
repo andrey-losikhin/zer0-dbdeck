@@ -138,34 +138,205 @@ fn config_dir() -> Result<PathBuf, String> {
         .ok_or_else(|| "Не удалось определить каталог настроек XDG".to_owned())
 }
 
-pub fn load_mode() -> ThemeMode {
-    let Ok(path) = config_dir() else {
-        return ThemeMode::default();
-    };
-    let Ok(data) = fs::read(path.join("theme.json")) else {
-        return ThemeMode::default();
-    };
-    serde_json::from_slice::<ThemePreferences>(&data)
-        .map(|prefs| prefs.mode)
+fn load_preferences() -> ThemePreferences {
+    config_dir()
+        .ok()
+        .and_then(|path| fs::read(path.join("theme.json")).ok())
+        .and_then(|data| serde_json::from_slice(&data).ok())
         .unwrap_or_default()
 }
 
+pub fn load_mode() -> ThemeMode {
+    load_preferences().mode
+}
+
+pub fn load_icon_colors() -> IconColors {
+    load_preferences().icon_colors
+}
+
 pub fn save_mode(mode: ThemeMode) -> Result<(), String> {
+    save_preferences(&ThemePreferences {
+        mode,
+        ..load_preferences()
+    })
+}
+
+pub fn save_icon_colors(icon_colors: IconColors) -> Result<(), String> {
+    save_preferences(&ThemePreferences {
+        icon_colors,
+        ..load_preferences()
+    })
+}
+
+fn save_preferences(prefs: &ThemePreferences) -> Result<(), String> {
     let path = config_dir()?.join("theme.json");
     let parent = path
         .parent()
         .ok_or_else(|| "Не удалось определить каталог настроек".to_owned())?;
     fs::create_dir_all(parent).map_err(|error| format!("Не удалось создать настройки: {error}"))?;
-    let data = serde_json::to_vec_pretty(&ThemePreferences { mode })
+    let data = serde_json::to_vec_pretty(prefs)
         .map_err(|error| format!("Не удалось сериализовать тему: {error}"))?;
     fs::write(path, data).map_err(|error| format!("Не удалось сохранить тему: {error}"))
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Default, Deserialize, Serialize)]
 struct ThemePreferences {
     #[serde(default)]
     mode: ThemeMode,
+    #[serde(default)]
+    icon_colors: IconColors,
 }
+
+/// How the tree icons are colored.
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IconColors {
+    #[default]
+    Type,
+    Connection,
+    Mono,
+}
+
+impl IconColors {
+    pub const ALL: [Self; 3] = [Self::Type, Self::Connection, Self::Mono];
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Type => "type",
+            Self::Connection => "connection",
+            Self::Mono => "mono",
+        }
+    }
+
+    pub fn from_id(id: Option<&str>) -> Self {
+        Self::ALL
+            .into_iter()
+            .find(|mode| Some(mode.id()) == id)
+            .unwrap_or_default()
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Type => "По типу объекта",
+            Self::Connection => "По цвету подключения",
+            Self::Mono => "Одноцветные",
+        }
+    }
+
+    /// Marks a widget tree; the colors themselves are CSS rules of the theme.
+    pub fn apply(self, widget: &impl gtk::prelude::IsA<gtk::Widget>) {
+        use gtk::prelude::*;
+        for mode in Self::ALL {
+            widget
+                .as_ref()
+                .remove_css_class(&format!("icon-colors-{}", mode.id()));
+        }
+        widget
+            .as_ref()
+            .add_css_class(&format!("icon-colors-{}", self.id()));
+    }
+}
+
+/// Icon colors in the order of `ObjectIcon::ALL`, readable on the sidebar and on
+/// a selected row. Hues follow the published palette of each theme.
+pub fn object_colors(mode: ThemeMode) -> [String; 12] {
+    let system_dark = !gtk::is_initialized_main_thread() || adw::StyleManager::default().is_dark();
+    let colors: [u32; 12] = match mode {
+        ThemeMode::CatppuccinMocha => [
+            0x89b4fa, 0xf9e2af, 0x94e2d5, 0xcba6f7, 0xf5c2e7, 0xfab387, 0xa6e3a1, 0x74c7ec,
+            0xf2cdcd, 0xb4befe, 0x9399b2, 0xf9e2af,
+        ],
+        ThemeMode::TokyoNight => [
+            0x7aa2f7, 0xe0af68, 0x7dcfff, 0xbb9af7, 0xf7768e, 0xff9e64, 0x9ece6a, 0x73daca,
+            0xcfc9c2, 0x2ac3de, 0x9aa5ce, 0xe0af68,
+        ],
+        ThemeMode::Dark => [
+            0x80b8ed, 0xe3b341, 0x42b8b0, 0xc3a6f5, 0xf0a0c8, 0xeab683, 0x8cceac, 0x6fc3df,
+            0xd8b4a0, 0xa9b8f5, 0xb9c5d1, 0xe3b341,
+        ],
+        ThemeMode::GruvboxDark => [
+            0x83a598, 0xfabd2f, 0x8ec07c, 0xd3869b, 0xfb4934, 0xfe8019, 0xb8bb26, 0x98971a,
+            0xd5c4a1, 0x83a598, 0xa89984, 0xfabd2f,
+        ],
+        ThemeMode::Nord => [
+            0x81a1c1, 0xebcb8b, 0x88c0d0, 0xb48ead, 0xbf616a, 0xd08770, 0xa3be8c, 0x8fbcbb,
+            0xe5e9f0, 0x5e81ac, 0xb4bccd, 0xebcb8b,
+        ],
+        ThemeMode::RosePine => [
+            0x3e8fb0, 0xf6c177, 0x9ccfd8, 0xc4a7e7, 0xeb6f92, 0xea9a97, 0xebbcba, 0x56949f,
+            0xe0def4, 0x907aa9, 0x908caa, 0xf6c177,
+        ],
+        ThemeMode::Noctalia => return noctalia_object_colors(&crate::noctalia::current()),
+        ThemeMode::System if system_dark => [
+            0x62a0ea, 0xf8e45c, 0x5bc8af, 0xdc8add, 0xed6f9f, 0xffa348, 0x57e389, 0x93ddc2,
+            0xdeddda, 0x99c1f1, 0xbdbdbd, 0xf8e45c,
+        ],
+        ThemeMode::System => [
+            0x1c71d8, 0x9c6e03, 0x0f7b6c, 0x813d9c, 0xa51d5d, 0xc64600, 0x1b7f50, 0x2a7f8e,
+            0x63452c, 0x3556a8, 0x5e5c64, 0x9c6e03,
+        ],
+    };
+    // Named system colors cannot be mixed here; its fixed surfaces are close enough.
+    let (panel, selection) = match mode {
+        ThemeMode::System if system_dark => (Rgb::hex(0x303030), Rgb::hex(0x3d3d3d)),
+        ThemeMode::System => (Rgb::hex(0xf6f5f4), Rgb::hex(0xdeddda)),
+        _ => {
+            let p = palette(mode);
+            (
+                Rgb::parse(&p.panel).unwrap_or(Rgb::hex(0x202020)),
+                Rgb::parse(&p.selection).unwrap_or(Rgb::hex(0x303030)),
+            )
+        }
+    };
+    colors.map(|color| readable_icon(Rgb::hex(color), panel, selection))
+}
+
+fn noctalia_object_colors(t: &Theme) -> [String; 12] {
+    [
+        t.accent,
+        t.warning,
+        t.tertiary,
+        t.secondary,
+        t.error,
+        t.error.mix(t.warning, 0.5),
+        t.success,
+        t.success.mix(t.accent, 0.5),
+        t.fg,
+        t.accent.mix(t.fg, 0.4),
+        t.muted,
+        t.warning,
+    ]
+    .map(|color| readable_icon(color, t.panel, t.selection))
+}
+
+fn readable_icon(color: Rgb, panel: Rgb, selection: Rgb) -> String {
+    use crate::noctalia::ensure_contrast;
+    ensure_contrast(ensure_contrast(color, panel, 3.0), selection, 3.0).to_string()
+}
+
+fn object_icon_css(mode: ThemeMode) -> String {
+    let mut css = String::from("image.object-icon { color: @dbdeck_muted; }\n");
+    for (icon, color) in crate::icons::ObjectIcon::ALL
+        .iter()
+        .zip(object_colors(mode))
+    {
+        css.push_str(&format!(
+            ".icon-colors-type image.{} {{ color: {color}; }}\n",
+            icon.class()
+        ));
+    }
+    for ((_, color), class) in connection_colors().iter().zip(CONNECTION_CLASSES) {
+        css.push_str(&format!(
+            ".icon-colors-connection .connection-color-{class} image.object-icon {{ color: {color}; }}\n"
+        ));
+    }
+    // Hover and selection must not repaint a colored icon.
+    css.push_str(".icon-colors-mono button:hover image.object-icon { color: @dbdeck_fg; }\n");
+    css
+}
+
+const CONNECTION_CLASSES: [&str; 7] =
+    ["blue", "teal", "green", "yellow", "orange", "red", "purple"];
 
 fn install_sql_schemes() -> Result<PathBuf, String> {
     let path = crate::app_instance::AppInstance::current()
@@ -414,7 +585,7 @@ fn interface_roles(mode: ThemeMode) -> String {
         p.alternate
     );
     if mode == ThemeMode::System {
-        css = "@define-color dbdeck_fg @window_fg_color; @define-color dbdeck_muted @window_fg_color; @define-color dbdeck_border alpha(@window_fg_color, 0.3); @define-color dbdeck_success @success_color; @define-color dbdeck_warning @warning_color; @define-color dbdeck_error @error_color; @define-color dbdeck_panel @window_bg_color; @define-color dbdeck_accent @accent_color; @define-color dbdeck_bg @view_bg_color; @define-color dbdeck_selection alpha(@accent_color, 0.25); @define-color dbdeck_alt @window_bg_color;".to_owned();
+        css = "@define-color dbdeck_fg @window_fg_color; @define-color dbdeck_muted alpha(@window_fg_color, 0.7); @define-color dbdeck_border alpha(@window_fg_color, 0.3); @define-color dbdeck_success @success_color; @define-color dbdeck_warning @warning_color; @define-color dbdeck_error @error_color; @define-color dbdeck_panel @window_bg_color; @define-color dbdeck_accent @accent_color; @define-color dbdeck_bg @view_bg_color; @define-color dbdeck_selection alpha(@accent_color, 0.25); @define-color dbdeck_alt @window_bg_color;".to_owned();
     }
     let noctalia = crate::noctalia::current();
     css.push_str(&format!(
@@ -425,11 +596,8 @@ fn interface_roles(mode: ThemeMode) -> String {
         ".tab-schema-name{{color:{};font-weight:600;}}",
         p.accent
     ));
-    for ((_, color), class) in connection_colors()
-        .iter()
-        .zip(["blue", "teal", "green", "yellow", "orange", "red", "purple"])
-    {
-        css.push_str(&format!(".connection-card-active.connection-color-{class},.table-context-popover.connection-color-{class}>contents{{border-color:{color};}} .active-connection-header.connection-color-{class}{{border-left-color:{color};}} .connection-row.connection-color-{class}{{border-left-color:{color};}}"));
+    for ((_, color), class) in connection_colors().iter().zip(CONNECTION_CLASSES) {
+        css.push_str(&format!(".connection-card-active.connection-color-{class},.table-context-popover.connection-color-{class}>contents{{border-color:{color};}} .active-connection-header.connection-color-{class}{{border-left-color:{color};}} .connection-branch.connection-color-{class}{{background:alpha({color},0.07);}} .connection-branch.connection-color-{class}>.connection-row{{border-left-color:{color};}}"));
     }
     css
 }
@@ -461,9 +629,10 @@ pub fn apply_mode(mode: ThemeMode, provider: &gtk::CssProvider) {
     };
     provider.load_from_data(&colors);
     let roles = interface_roles(mode);
+    let object_icons = object_icon_css(mode);
     let layout = include_str!("../assets/themes/layout.css");
     provider.load_from_data(&format!(
-        "{colors}\n{roles}\n{SQL_CONTROLS_CSS}\n{SETTINGS_CSS}\n{THEMED_ICONS_CSS}\n{SELECT_CSS}\n{CATALOG_TREE_CSS}\n{layout}"
+        "{colors}\n{roles}\n{SQL_CONTROLS_CSS}\n{SETTINGS_CSS}\n{THEMED_ICONS_CSS}\n{SELECT_CSS}\n{CATALOG_TREE_CSS}\n{object_icons}\n{layout}"
     ));
 }
 
@@ -492,13 +661,9 @@ window.preferences, preferencespage { background: var(--window-bg-color); color:
 preferencesgroup { color: var(--window-fg-color); }
 .preferences row { background: var(--card-bg-color); color: var(--card-fg-color); border-color: var(--border-color); }
 .preferences row:hover { background: color-mix(in srgb, var(--card-fg-color) 8%, var(--card-bg-color)); }
-.navigation-rail { background: var(--sidebar-bg-color); border-right: 1px solid var(--sidebar-border-color); }
-.sidebar-panel, .sidebar-stack { background: var(--sidebar-bg-color); color: var(--sidebar-fg-color); }
-.sidebar-title { color: color-mix(in srgb, var(--sidebar-fg-color) 78%, transparent); font-size: 14px; font-weight: 500; }
-.sidebar-nav-button { color: color-mix(in srgb, var(--sidebar-fg-color) 72%, transparent); }
-.sidebar-nav-button:hover, .table-nav-item:hover { background: color-mix(in srgb, var(--sidebar-fg-color) 8%, var(--sidebar-bg-color)); color: var(--sidebar-fg-color); }
+.sidebar-panel { background: var(--sidebar-bg-color); color: var(--sidebar-fg-color); }
+.table-nav-item:hover { background: color-mix(in srgb, var(--sidebar-fg-color) 8%, var(--sidebar-bg-color)); color: var(--sidebar-fg-color); }
 button:hover image { color: var(--accent-color); }
-.sidebar-nav-active { background: transparent; color: var(--accent-color); }
 .schema-tree-row:hover { background: color-mix(in srgb, var(--sidebar-fg-color) 8%, var(--sidebar-bg-color)); color: var(--sidebar-fg-color); }
 .schema-tree-row-active, .schema-tree-row-active:hover { background: transparent; color: var(--accent-color); }
 .schema-tree-row-active label { color: var(--accent-color); }
@@ -609,13 +774,9 @@ window.preferences, preferencespage { background: #1e1e2e; color: #cdd6f4; }
 preferencesgroup { color: #cdd6f4; }
 .preferences row { background: #181825; color: #cdd6f4; border-color: #45475a; }
 .preferences row:hover { background: #313244; }
-.navigation-rail { background: #11111b; border-right: 1px solid #45475a; }
-.sidebar-panel, .sidebar-stack { background: #181825; color: #cdd6f4; }
-.sidebar-title { color: #9399b2; font-size: 14px; font-weight: 500; }
-.sidebar-nav-button { color: #9399b2; }
-.sidebar-nav-button:hover, .table-nav-item:hover { background: #313244; color: #cdd6f4; }
+.sidebar-panel { background: #181825; color: #cdd6f4; }
+.table-nav-item:hover { background: #313244; color: #cdd6f4; }
 button:hover image { color: #94e2d5; }
-.sidebar-nav-active { background: transparent; color: #94e2d5; }
 .schema-tree-row:hover { background: #313244; color: #cdd6f4; }
 .schema-tree-row-active, .schema-tree-row-active:hover { background: transparent; color: #94e2d5; }
 .schema-tree-row-active label { color: #94e2d5; }
@@ -727,13 +888,10 @@ window.preferences, preferencespage { background: #111720; color: #f1f5f9; }
 preferencesgroup { color: #f1f5f9; }
 .preferences row { background: #1b2733; color: #f1f5f9; border-color: #3a4a5a; }
 .preferences row:hover { background: #2a3948; }
-.navigation-rail { background: #1a2531; border-right: 1px solid #3a4a5a; }
-.sidebar-panel, .sidebar-stack { background: #1b2733; color: #f1f5f9; }
-.sidebar-title, .dim-label, .connection-details { color: #b9c5d1; }
-.sidebar-nav-button { color: #b9c5d1; }
-.sidebar-nav-button:hover, .table-nav-item:hover { background: #2a3948; color: #f1f5f9; }
+.sidebar-panel { background: #1b2733; color: #f1f5f9; }
+.dim-label, .connection-details { color: #b9c5d1; }
+.table-nav-item:hover { background: #2a3948; color: #f1f5f9; }
 button:hover image { color: #94e2d5; }
-.sidebar-nav-active { background: transparent; color: #42b8b0; }
 .schema-tree-row:hover { background: #2a3948; color: #f1f5f9; }
 .schema-tree-row-active, .schema-tree-row-active:hover { background: transparent; color: #42b8b0; }
 .schema-tree-row-active label { color: #42b8b0; }
@@ -875,7 +1033,11 @@ mod tests {
             ThemeMode::Noctalia,
         ] {
             assert_eq!(ThemeMode::from_id(Some(mode.id())), mode);
-            let json = serde_json::to_string(&ThemePreferences { mode }).unwrap();
+            let json = serde_json::to_string(&ThemePreferences {
+                mode,
+                ..Default::default()
+            })
+            .unwrap();
             assert_eq!(
                 serde_json::from_str::<ThemePreferences>(&json)
                     .unwrap()
@@ -892,6 +1054,48 @@ mod tests {
             ThemeMode::from_id(Some("unknown")),
             ThemeMode::CatppuccinMocha
         );
+    }
+
+    #[test]
+    fn icon_colors_meet_contrast_and_stay_distinct_in_every_theme() {
+        let assert_colors = |name: &str, colors: &[String; 12], p: &Palette| {
+            for (icon, color) in crate::icons::ObjectIcon::ALL.iter().zip(colors) {
+                for (surface, value) in [("panel", &p.panel), ("selection", &p.selection)] {
+                    let ratio = contrast_of(color, value);
+                    assert!(ratio >= 3.0, "{name} {icon:?}/{surface}: {ratio:.2}");
+                }
+            }
+            // Relations and routines are listed side by side.
+            let relations: std::collections::HashSet<_> = colors[2..7].iter().collect();
+            assert_eq!(relations.len(), 5, "{name}: {relations:?}");
+        };
+        for mode in [
+            ThemeMode::Dark,
+            ThemeMode::TokyoNight,
+            ThemeMode::CatppuccinMocha,
+            ThemeMode::GruvboxDark,
+            ThemeMode::Nord,
+            ThemeMode::RosePine,
+            ThemeMode::System,
+        ] {
+            assert_colors(mode.id(), &object_colors(mode), &palette(mode));
+        }
+        let fallback = Theme::fallback();
+        assert_colors(
+            "noctalia",
+            &noctalia_object_colors(&fallback),
+            &fallback.palette(),
+        );
+    }
+
+    #[test]
+    fn icon_color_setting_defaults_for_older_files() {
+        let old: ThemePreferences = serde_json::from_str(r#"{"mode":"nord"}"#).unwrap();
+        assert_eq!(old.icon_colors, IconColors::Type);
+        for mode in IconColors::ALL {
+            assert_eq!(IconColors::from_id(Some(mode.id())), mode);
+        }
+        assert_eq!(IconColors::from_id(Some("unknown")), IconColors::Type);
     }
 
     #[test]
@@ -1047,14 +1251,23 @@ const CATALOG_TREE_CSS: &str = r#"
     box-shadow: inset 0 0 0 1px alpha(@accent_bg_color, 0.65);
 }
 .connection-card-active { background: alpha(@accent_bg_color, 0.08); }
-.database-tree-row { border: 1px solid transparent; border-radius: 4px; }
+.database-tree-row { border: 1px solid transparent; border-left-width: 3px; border-radius: 4px; }
 .database-tree-row-active, .database-tree-row-active:hover {
-    background: alpha(@accent_bg_color, 0.16);
+    background: alpha(@accent_bg_color, 0.28);
     border-color: alpha(@accent_bg_color, 0.65);
-    color: @accent_color;
+    border-left-color: @accent_color;
+    color: @dbdeck_fg;
 }
-.database-tree-row-active label, .database-tree-row-active image { color: @accent_color; }
+.database-tree-row.database-tree-row-active label { color: @dbdeck_fg; font-weight: 700; }
+.database-tree-row-active image { color: @accent_color; }
+.database-branch-open { margin-top: 2px; margin-bottom: 8px; }
+.database-branch-children { border-left: 1px solid alpha(@dbdeck_fg, 0.3); padding-left: 5px; }
 .tree-row-line { border-radius: 4px; }
+.database-tree-row-off label { color: @dbdeck_muted; }
+.status-dot-connected { background: @dbdeck_success; }
+.status-dot-connecting { background: @dbdeck_warning; }
+.status-dot-lost, .status-dot-failed { background: @dbdeck_error; }
+.status-dot-off { border-color: @dbdeck_muted; }
 .tree-row-action { min-width: 24px; min-height: 22px; padding: 0 4px; margin-left: 2px; border-radius: 4px; opacity: 0.45; transition: opacity 120ms ease-out; }
 .tree-row-line:hover .tree-row-action, .tree-row-action:focus-visible { opacity: 0.85; }
 .tree-row-action:hover { opacity: 1; background: alpha(@accent_bg_color, 0.16); }

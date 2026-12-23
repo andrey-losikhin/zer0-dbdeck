@@ -44,13 +44,20 @@ pub struct DbObject {
 pub enum DbObjectKind {
     Table,
     View,
+    MaterializedView,
+    /// A PostgreSQL table that lives on another server; shown read-only.
+    ForeignTable,
 }
 
 impl DbObjectKind {
-    pub fn icon_name(&self) -> &'static str {
-        match self {
-            Self::Table => "x-office-spreadsheet-symbolic",
-            Self::View => "view-list-symbolic",
+    /// Reads `table_type` of `information_schema.tables`; `MATERIALIZED VIEW` is our own value.
+    fn from_catalog(kind: &str) -> Self {
+        match kind.to_ascii_uppercase().as_str() {
+            "VIEW" => Self::View,
+            "MATERIALIZED VIEW" => Self::MaterializedView,
+            // "FOREIGN TABLE" before PostgreSQL 12.
+            "FOREIGN" | "FOREIGN TABLE" => Self::ForeignTable,
+            _ => Self::Table,
         }
     }
 }
@@ -822,10 +829,19 @@ impl DbPool {
                 .await
                 .map_err(|error| db_error(&error))?;
                 let rows = sqlx::query(&format!(
-                    "SELECT table_schema AS table_schema, table_name AS table_name, table_type AS object_type \
-                     FROM information_schema.tables \
-                     WHERE table_type IN ('BASE TABLE', 'VIEW') \
-                       AND ($1 OR (table_schema NOT IN ('information_schema', 'pg_catalog') \
+                    "SELECT table_schema, table_name, object_type FROM ( \
+                         SELECT table_schema::text, table_name::text, table_type::text AS object_type \
+                         FROM information_schema.tables \
+                         WHERE table_type IN ('BASE TABLE', 'VIEW', 'FOREIGN', 'FOREIGN TABLE') \
+                         UNION ALL \
+                         SELECT n.nspname::text, c.relname::text, 'MATERIALIZED VIEW' \
+                         FROM pg_catalog.pg_class c \
+                         JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+                         WHERE c.relkind = 'm' \
+                           AND (pg_catalog.pg_has_role(c.relowner, 'USAGE') \
+                                OR pg_catalog.has_any_column_privilege(c.oid, 'SELECT')) \
+                     ) AS objects \
+                     WHERE ($1 OR (table_schema NOT IN ('information_schema', 'pg_catalog') \
                                    AND table_schema NOT LIKE 'pg\\_toast%' \
                                    AND table_schema NOT LIKE 'pg\\_temp\\_%')) \
                      ORDER BY CASE WHEN table_schema = 'public' THEN 0 \
@@ -848,15 +864,10 @@ impl DbPool {
                             name: row
                                 .try_get("table_name")
                                 .map_err(|error| error.to_string())?,
-                            kind: if row
-                                .try_get::<String, _>("object_type")
-                                .map_err(|error| error.to_string())?
-                                .eq_ignore_ascii_case("VIEW")
-                            {
-                                DbObjectKind::View
-                            } else {
-                                DbObjectKind::Table
-                            },
+                            kind: DbObjectKind::from_catalog(
+                                &row.try_get::<String, _>("object_type")
+                                    .map_err(|error| error.to_string())?,
+                            ),
                         })
                     }),
                 )
@@ -902,15 +913,10 @@ impl DbPool {
                             name: row
                                 .try_get("table_name")
                                 .map_err(|error| error.to_string())?,
-                            kind: if row
-                                .try_get::<String, _>("object_type")
-                                .map_err(|error| error.to_string())?
-                                .eq_ignore_ascii_case("VIEW")
-                            {
-                                DbObjectKind::View
-                            } else {
-                                DbObjectKind::Table
-                            },
+                            kind: DbObjectKind::from_catalog(
+                                &row.try_get::<String, _>("object_type")
+                                    .map_err(|error| error.to_string())?,
+                            ),
                         })
                     }),
                 )
@@ -1902,9 +1908,11 @@ async fn table_columns_pg<'e, E: Executor<'e, Database = sqlx::Postgres>>(
     pool: E,
     object: &DbObject,
 ) -> Result<Vec<DbColumn>, DbError> {
+    // information_schema has no materialized views, so theirs come from pg_catalog
+    // with the same type names.
     sqlx::query(
-        "SELECT c.column_name AS column_name, c.data_type AS data_type, \
-                c.udt_schema AS udt_schema, c.udt_name AS udt_name, \
+        "SELECT c.column_name::text AS column_name, c.data_type::text AS data_type, \
+                c.udt_schema::text AS udt_schema, c.udt_name::text AS udt_name, \
                 pg_catalog.json_build_array(c.udt_schema, c.udt_name, c.domain_schema, c.domain_name, \
                     c.collation_schema, c.collation_name, c.character_maximum_length, \
                     c.numeric_precision, c.numeric_scale, c.datetime_precision, c.interval_type)::text AS key_type, \
@@ -1919,10 +1927,26 @@ async fn table_columns_pg<'e, E: Executor<'e, Database = sqlx::Postgres>>(
                         WHERE tc.constraint_type = 'PRIMARY KEY' \
                           AND kcu.table_schema = c.table_schema \
                           AND kcu.table_name = c.table_name \
-                          AND kcu.column_name = c.column_name) AS is_primary_key \
+                          AND kcu.column_name = c.column_name) AS is_primary_key, \
+                c.ordinal_position::int AS position \
          FROM information_schema.columns c \
          WHERE c.table_schema = $1 AND c.table_name = $2 \
-         ORDER BY c.ordinal_position",
+         UNION ALL \
+         SELECT a.attname::text, \
+                CASE WHEN t.typcategory = 'A' AND t.typlen = -1 AND t.typelem <> 0 THEN 'ARRAY' \
+                     WHEN tn.nspname = 'pg_catalog' THEN pg_catalog.format_type(t.oid, NULL) \
+                     ELSE 'USER-DEFINED' END, \
+                tn.nspname::text, t.typname::text, \
+                pg_catalog.format_type(a.atttypid, a.atttypmod), false, false, a.attnum::int \
+         FROM pg_catalog.pg_attribute a \
+         JOIN pg_catalog.pg_class m ON m.oid = a.attrelid AND m.relkind = 'm' \
+         JOIN pg_catalog.pg_namespace n ON n.oid = m.relnamespace \
+         JOIN pg_catalog.pg_type own ON own.oid = a.atttypid \
+         JOIN pg_catalog.pg_type t \
+           ON t.oid = CASE WHEN own.typtype = 'd' THEN own.typbasetype ELSE own.oid END \
+         JOIN pg_catalog.pg_namespace tn ON tn.oid = t.typnamespace \
+         WHERE n.nspname = $1 AND m.relname = $2 AND a.attnum > 0 AND NOT a.attisdropped \
+         ORDER BY position",
     )
     .bind(&object.schema)
     .bind(&object.name)

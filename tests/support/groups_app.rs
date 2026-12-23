@@ -75,7 +75,7 @@ fn groups(kind: DatabaseKind, port: u16, password_key: &str, second: &str) {
         &ui,
         Event::Connected("root".into(), profile.clone(), Ok(pool.clone())),
     );
-    until(|| ui.objects_available.get());
+    until(|| ui.activity.active() == 0);
     assert_eq!(ui.session_tabs.n_pages(), 0);
     assert!(!ui.session_tabs.is_visible());
     assert!(!ui.session_table_tabs.borrow().contains_key(&root_key));

@@ -1,6 +1,9 @@
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
+/// Room for the toolbar of the connection tree.
+pub const MIN_SIDEBAR_WIDTH: i32 = 264;
+
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(default)]
 pub struct Layout {
@@ -31,7 +34,7 @@ impl Layout {
             .and_then(|path| std::fs::read(path).ok())
             .and_then(|data| serde_json::from_slice(&data).ok())
             .unwrap_or_default();
-        layout.sidebar_width = layout.sidebar_width.clamp(318, 1600);
+        layout.sidebar_width = layout.sidebar_width.clamp(MIN_SIDEBAR_WIDTH, 1600);
         layout.sql_position = layout.sql_position.clamp(100, 1600);
         layout
     }

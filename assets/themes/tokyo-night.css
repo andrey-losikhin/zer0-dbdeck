@@ -39,13 +39,10 @@ window.preferences, preferencespage { background: #1a1b26; color: #c0caf5; }
 preferencesgroup { color: #c0caf5; }
 .preferences row { background: #1f2335; color: #c0caf5; border-color: #414868; }
 .preferences row:hover { background: #24283b; }
-.navigation-rail { background: #16161e; border-right: 1px solid #414868; }
-.sidebar-panel, .sidebar-stack { background: #1f2335; color: #c0caf5; }
-.sidebar-title, .dim-label, .connection-details { color: #9aa5ce; }
-.sidebar-nav-button { color: #9aa5ce; }
-.sidebar-nav-button:hover, .table-nav-item:hover { background: #24283b; color: #c0caf5; }
+.sidebar-panel { background: #1f2335; color: #c0caf5; }
+.dim-label, .connection-details { color: #9aa5ce; }
+.table-nav-item:hover { background: #24283b; color: #c0caf5; }
 button:hover image { color: #7aa2f7; }
-.sidebar-nav-active { background: transparent; color: #7aa2f7; }
 .schema-tree-row:hover { background: #24283b; color: #c0caf5; }
 .schema-tree-row-active, .schema-tree-row-active:hover { background: transparent; color: #7aa2f7; }
 .schema-tree-row-active label { color: #7aa2f7; }

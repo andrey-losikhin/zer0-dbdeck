@@ -381,7 +381,8 @@ fn copyable_errors_and_status_messages() {
         ProfileStatus::Error("Отказ в подключении".into()),
     );
     refresh_profiles(&ui);
-    let connection = find(ui.profiles.upcast_ref(), "connection-status")
+    until(|| find(ui.objects.upcast_ref(), "connection-status").is_some());
+    let connection = find(ui.objects.upcast_ref(), "connection-status")
         .unwrap()
         .downcast::<gtk::Label>()
         .unwrap();

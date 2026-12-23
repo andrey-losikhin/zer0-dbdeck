@@ -735,6 +735,26 @@ impl SettingsStore {
         .map_err(ProfileSaveError::Settings)
     }
 
+    /// Moves the password of a gopass connection into the encrypted storage.
+    pub fn detach_gopass(&mut self, id: &str, password: &str) -> Result<(), String> {
+        let index = self
+            .profiles
+            .iter()
+            .position(|p| p.id == id && p.gopass_entry.is_some())
+            .ok_or("Подключение не связано с gopass")?;
+        if password.is_empty() {
+            return Err("В записи gopass пустой пароль".to_owned());
+        }
+        self.commit(|store| {
+            store
+                .vault
+                .values
+                .insert(id.to_owned(), password.to_owned());
+            store.profiles[index].gopass_entry = None;
+            store.profiles[index].password_saved = true;
+        })
+    }
+
     pub fn export_backup(&self, path: &PathBuf) -> Result<(), String> {
         let key = self
             .vault
@@ -831,12 +851,50 @@ impl SettingsStore {
         result
     }
 
+    /// Adds connections or replaces those with the same ID, together with their
+    /// password source; `None` means that no password is stored here.
+    pub fn merge_connections(
+        &mut self,
+        connections: Vec<(ConnectionProfile, Option<Zeroizing<String>>)>,
+    ) -> Result<(), String> {
+        for (profile, _) in &connections {
+            validate_profile(profile)?;
+        }
+        self.commit(|store| {
+            for (profile, password) in connections {
+                if let Some(mut old) = store.vault.values.remove(&profile.id) {
+                    old.zeroize();
+                }
+                if let Some(password) = password {
+                    store
+                        .vault
+                        .values
+                        .insert(profile.id.clone(), password.to_string());
+                }
+                match store.profiles.iter_mut().find(|p| p.id == profile.id) {
+                    Some(saved) => *saved = profile,
+                    None => store.profiles.push(profile),
+                }
+            }
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn isolated(root: &std::path::Path) -> Self {
+        Self::load_from(
+            root.join("connections.dbdeck"),
+            root.join("legacy/connections.json"),
+            root.join("legacy/credentials.vault"),
+        )
+        .unwrap()
+    }
+
     fn write_profiles(&self) -> Result<(), String> {
         self.export_backup(&self.path)
     }
 }
 
-fn validate_profile(profile: &ConnectionProfile) -> Result<(), String> {
+pub(crate) fn validate_profile(profile: &ConnectionProfile) -> Result<(), String> {
     if profile.id.is_empty()
         || profile.name.trim().is_empty()
         || profile.host.trim().is_empty()
@@ -1030,7 +1088,7 @@ impl CredentialVault {
     }
 }
 
-fn derive_key(password: &str, salt: &[u8; 16]) -> Result<Zeroizing<Vec<u8>>, String> {
+pub(crate) fn derive_key(password: &str, salt: &[u8; 16]) -> Result<Zeroizing<Vec<u8>>, String> {
     let mut key = Zeroizing::new(vec![0_u8; KEY_LEN]);
     let iterations = std::num::NonZeroU32::new(PBKDF2_ITERATIONS).expect("non-zero iterations");
     pbkdf2::derive(
@@ -1048,7 +1106,7 @@ fn encrypt(key: &[u8], nonce: &[u8; 12], plaintext: &[u8]) -> Result<Vec<u8>, St
     encrypt_with_aad(key, nonce, plaintext, b"zer0-dbdeck credentials v1")
 }
 
-fn encrypt_with_aad(
+pub(crate) fn encrypt_with_aad(
     key: &[u8],
     nonce: &[u8; 12],
     plaintext: &[u8],
@@ -1072,7 +1130,7 @@ fn decrypt(key: &[u8], nonce: &[u8; 12], ciphertext: &[u8]) -> Result<Vec<u8>, S
     decrypt_with_aad(key, nonce, ciphertext, b"zer0-dbdeck credentials v1")
 }
 
-fn decrypt_with_aad(
+pub(crate) fn decrypt_with_aad(
     key: &[u8],
     nonce: &[u8; 12],
     ciphertext: &[u8],
@@ -1121,7 +1179,7 @@ pub(crate) fn write_secure_file(path: &PathBuf, data: &[u8]) -> Result<(), Strin
     Ok(())
 }
 
-fn hex_encode(bytes: &[u8]) -> String {
+pub(crate) fn hex_encode(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut output = String::with_capacity(bytes.len() * 2);
     for byte in bytes {
@@ -1131,7 +1189,7 @@ fn hex_encode(bytes: &[u8]) -> String {
     output
 }
 
-fn hex_decode(value: &str) -> Result<Vec<u8>, String> {
+pub(crate) fn hex_decode(value: &str) -> Result<Vec<u8>, String> {
     if !value.len().is_multiple_of(2) {
         return Err("Зашифрованные данные имеют неправильную длину".to_owned());
     }
@@ -1389,12 +1447,7 @@ mod tests {
         }
     }
     fn isolated(root: &std::path::Path) -> SettingsStore {
-        SettingsStore::load_from(
-            root.join("connections.dbdeck"),
-            root.join("legacy/connections.json"),
-            root.join("legacy/credentials.vault"),
-        )
-        .unwrap()
+        SettingsStore::isolated(root)
     }
     #[test]
     fn sql_workspace_is_encrypted_portable_and_atomic() {

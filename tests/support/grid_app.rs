@@ -2,6 +2,7 @@
 use super::*;
 use webkit6::prelude::WebViewExt;
 
+#[track_caller]
 pub(super) fn until(mut ready: impl FnMut() -> bool) {
     let deadline = std::time::Instant::now() + Duration::from_secs(20);
     loop {
@@ -1806,14 +1807,7 @@ fn workspace_controls_layout_and_risk() {
         .build();
     app.register(None::<&gtk::gio::Cancellable>).unwrap();
     let ui = build_window(&app, runtime);
-    let nav = &ui.connections_nav;
-    until(|| nav.width() > 0);
-    let rail = nav.parent().unwrap();
-    let nav_bounds = nav.compute_bounds(&rail).unwrap();
-    assert!(
-        (nav_bounds.x() + nav_bounds.width() / 2.0 - rail.width() as f32 / 2.0).abs() < 1.5,
-        "navigation is not centered"
-    );
+    until(|| ui.sidebar.width() > 0);
     for name in [
         "database",
         "tables",
@@ -1911,8 +1905,11 @@ fn workspace_controls_layout_and_risk() {
         gtk::gdk::Key::b,
         gtk::gdk::ModifierType::CONTROL_MASK
     ));
-    until(|| body.position() <= 60);
-    assert!(ui.connections_nav.is_mapped() && ui.tables_nav.is_mapped());
+    until(|| !ui.sidebar.is_mapped());
+    assert!(
+        ui.sidebar_toggle.is_mapped(),
+        "the panel can be shown again"
+    );
     assert_eq!(ui.layout.borrow().sidebar_width, 500);
     layout_snapshot(&ui.window, "target/workspace-sidebar-collapsed.png");
     ui.sidebar_toggle.set_active(true);
@@ -2094,7 +2091,7 @@ fn workspace_controls_layout_and_risk() {
     let reopened = build_window(&app, ui.runtime.clone());
     until(|| reopened.window.is_mapped());
     assert!(!reopened.sidebar_toggle.is_active());
-    assert!(reopened.connections_nav.is_mapped());
+    assert!(!reopened.sidebar.is_visible());
     reopened.sidebar_toggle.set_active(true);
     let restored_body = first_paned(&reopened.window.content().unwrap()).unwrap();
     until(|| restored_body.position() == 500);
@@ -2113,6 +2110,16 @@ pub(super) fn named_widget(root: &gtk::Widget, name: &str) -> Option<gtk::Widget
         child = widget.next_sibling();
     }
     None
+}
+
+fn rgba_hex(color: &gtk::gdk::RGBA) -> String {
+    let channel = |value: f32| (value * 255.0).round() as u8;
+    format!(
+        "#{:02x}{:02x}{:02x}",
+        channel(color.red()),
+        channel(color.green()),
+        channel(color.blue())
+    )
 }
 
 #[test]
@@ -2151,12 +2158,8 @@ fn settings_theme_controls() {
         ThemeMode::TokyoNight,
         "theme selection is persisted"
     );
-    let active_icon = ui
-        .connections_nav
-        .child()
-        .unwrap()
-        .downcast::<gtk::Image>()
-        .unwrap();
+    let active_icon = penpot_icon_image("database-active");
+    ui.sidebar.append(&active_icon);
     let icons = gtk::IconTheme::for_display(&gtk::gdk::Display::default().unwrap());
     let table_icon = penpot_icon_image("tables-active");
     assert!(icons.has_icon(&table_icon.icon_name().unwrap()));
@@ -2174,6 +2177,40 @@ fn settings_theme_controls() {
             vector.file().unwrap().path().unwrap().extension().unwrap(),
             "svg"
         );
+    }
+    let icon_colors = named_widget(&content, "settings-icon-colors")
+        .unwrap()
+        .downcast::<gtk::ComboBoxText>()
+        .unwrap();
+    let legend = named_widget(&content, "settings-icon-legend").unwrap();
+    let sample = legend
+        .first_child()
+        .and_then(|item| item.next_sibling())
+        .and_then(|item| item.next_sibling())
+        .and_then(|item| item.first_child())
+        .unwrap();
+    assert!(sample.has_css_class("object-icon-table"));
+    ui.preferences.set_default_size(760, 900);
+    until(|| ui.preferences.height() >= 850);
+    let sample_color = || rgba_hex(&sample.style_context().color());
+    for (id, expected) in [
+        ("connection", "#4f8fe8".to_owned()),
+        ("mono", theme::palette(ThemeMode::TokyoNight).muted),
+        (
+            "type",
+            theme::object_colors(ThemeMode::TokyoNight)[2].clone(),
+        ),
+    ] {
+        icon_colors.set_active_id(Some(id));
+        assert_eq!(
+            theme::load_icon_colors().id(),
+            id,
+            "the choice is persisted"
+        );
+        assert_eq!(theme::load_mode(), ThemeMode::TokyoNight);
+        assert!(ui.window.has_css_class(&format!("icon-colors-{id}")));
+        until(|| sample_color() == expected);
+        layout_snapshot(&ui.preferences, &format!("target/settings-icons-{id}.png"));
     }
     let database_icon = profile_tab_icon("database", "#df626b");
     let database_name = database_icon.icon_name().unwrap();
@@ -3061,7 +3098,8 @@ fn sql_editor_assistance_and_connected_icon() {
         }
         None
     }
-    let image = connected_image(ui.profiles.upcast_ref()).unwrap();
+    until(|| connected_image(ui.objects.upcast_ref()).is_some());
+    let image = connected_image(ui.objects.upcast_ref()).unwrap();
     assert_eq!(image.pixel_size(), 18);
     for mode in [
         ThemeMode::CatppuccinMocha,
@@ -3356,7 +3394,7 @@ fn sql_editor_assistance_and_connected_icon() {
     ui.profile_status.borrow_mut().remove(&profile.id);
     ui.sessions.borrow_mut().clear();
     refresh_profiles(&ui);
-    assert!(connected_image(ui.profiles.upcast_ref()).is_none());
+    until(|| connected_image(ui.objects.upcast_ref()).is_none());
     ui.window.close();
     runtime.block_on(pool.close());
 }
@@ -3834,18 +3872,22 @@ fn postgres_server_browser_navigation_and_icons() {
         }
     }
     fn database_button(ui: &Ui, database: &str) -> Option<gtk::Button> {
-        let mut child = ui.objects.first_child();
-        while let Some(widget) = child {
-            child = widget.next_sibling();
-            if let Some(button) = row_button(&widget) {
-                if button.tooltip_text().as_deref()
-                    == Some(format!("Открыть базу {database}").as_str())
+        fn find(widget: &gtk::Widget, tooltip: &str) -> Option<gtk::Button> {
+            let mut child = widget.first_child();
+            while let Some(current) = child {
+                if let Some(button) = row_button(&current)
+                    && button.tooltip_text().as_deref() == Some(tooltip)
                 {
                     return Some(button);
                 }
+                if let Some(found) = find(&current, tooltip) {
+                    return Some(found);
+                }
+                child = current.next_sibling();
             }
+            None
         }
-        None
+        find(ui.objects.upcast_ref(), &format!("Открыть базу {database}"))
     }
     fn contains_text(widget: &gtk::Widget, text: &str) -> bool {
         if widget
@@ -3875,6 +3917,11 @@ fn postgres_server_browser_navigation_and_icons() {
         }
         panic!("schema {name} must be present");
     }
+    /// Selects a database the way a double click does.
+    fn open_database(ui: &Rc<Ui>, profile: &ConnectionProfile, database: &str) {
+        let pool = catalog_tree::profile_pool(ui, profile).unwrap();
+        open_database_session(ui, profile.clone(), pool, database);
+    }
     until(|| database_button(&ui, "dbdeck_test").is_some());
     let theme = gtk::IconTheme::for_display(&gtk::gdk::Display::default().unwrap());
     for name in [
@@ -3887,18 +3934,20 @@ fn postgres_server_browser_navigation_and_icons() {
         assert!(theme.has_icon(&format!("dbdeck-{name}-symbolic")));
     }
     database_button(&ui, "dbdeck_test").unwrap().emit_clicked();
-    until(|| {
-        ui.table_list_items
-            .borrow()
-            .iter()
-            .any(|(_, o)| o.schema == "crm" && o.name == "events")
-    });
+    until(|| catalog_tree::has_object(&ui, "crm", "events"));
     assert_eq!(ui.sessions.borrow().len(), 2);
+    assert_eq!(
+        profile_session_key(ui.current_profile.borrow().as_ref().unwrap()),
+        root_key,
+        "expanding a database does not select it"
+    );
+    open_database(&ui, &profile, "dbdeck_test");
     assert_eq!(
         ui.session_tabs.n_pages(),
         0,
         "a database opens without a schema tab"
     );
+    until(|| catalog_tree::has_object(&ui, "crm", "events"));
     assert!(
         database_button(&ui, "dbdeck_test")
             .unwrap()
@@ -3914,8 +3963,16 @@ fn postgres_server_browser_navigation_and_icons() {
         "crm",
     );
     crm.emit_clicked();
-    assert!(row_children(&crm).unwrap().is_visible());
+    // The tree was drawn again, so the row is looked up anew.
+    let crm = schema_button(
+        &row_children(&database_button(&ui, "dbdeck_test").unwrap()).unwrap(),
+        "crm",
+    );
+    assert!(contains_text(&row_children(&crm).unwrap(), "events"));
+    let selected = ui.current_profile.borrow().clone().unwrap();
+    open_schema_in_tree(&ui, &selected, "crm");
     database_button(&ui, "postgres").unwrap().emit_clicked();
+    open_database(&ui, &profile, "postgres");
     until(|| {
         ui.current_profile
             .borrow()
@@ -3941,11 +3998,17 @@ fn postgres_server_browser_navigation_and_icons() {
             .is_visible(),
         "schema expansion is remembered"
     );
-    let public = schema_button(&row_children(&postgres).unwrap(), "public");
-    assert!(contains_text(
-        &row_children(&public).unwrap(),
-        "Нет таблиц и представлений"
-    ));
+    // The note waits for the functions and types of the schema.
+    until(|| {
+        let public = schema_button(
+            &row_children(&database_button(&ui, "postgres").unwrap()).unwrap(),
+            "public",
+        );
+        contains_text(
+            &row_children(&public).unwrap(),
+            "Нет таблиц и представлений",
+        )
+    });
     layout_snapshot(&ui.window, "target/postgres-inline-tree.png");
     // A table in another expanded DB must use that DB's pool, not the active postgres pool.
     let table = ui
@@ -3996,7 +4059,7 @@ fn postgres_server_browser_navigation_and_icons() {
     layout_snapshot(&ui.window, "target/postgres-inline-active-table.png");
     // A retained button from a closed database must never use the other database's pool.
     let closed_key = profile_session_key(ui.current_profile.borrow().as_ref().unwrap());
-    database_button(&ui, "postgres").unwrap().emit_clicked();
+    open_database(&ui, &profile, "postgres");
     until(|| ui.current_profile.borrow().as_ref().unwrap().database == "postgres");
     close_session(&ui, &closed_key);
     table.emit_clicked();
@@ -4005,18 +4068,14 @@ fn postgres_server_browser_navigation_and_icons() {
         "postgres"
     );
     assert!(!ui.sessions.borrow().contains_key(&closed_key));
-    assert!(!contains_text(
-        &row_children(&database_button(&ui, "dbdeck_test").unwrap()).unwrap(),
-        "crm"
-    ));
-    database_button(&ui, "dbdeck_test").unwrap().emit_clicked();
+    assert!(
+        row_children(&database_button(&ui, "dbdeck_test").unwrap())
+            .is_none_or(|children| !contains_text(&children, "crm"))
+    );
+    open_database(&ui, &profile, "dbdeck_test");
     until(|| {
         ui.current_profile.borrow().as_ref().unwrap().database == "dbdeck_test"
-            && ui
-                .table_list_items
-                .borrow()
-                .iter()
-                .any(|(_, o)| o.schema == "crm" && o.name == "events")
+            && catalog_tree::has_object(&ui, "crm", "events")
     });
     // Closing the server tab leaves the inline database tree usable.
     close_session(&ui, &root_key);
@@ -4026,9 +4085,12 @@ fn postgres_server_browser_navigation_and_icons() {
     export_app_tests::select_target_database("dbdeck_test");
     until(|| ui.current_profile.borrow().as_ref().unwrap().database == "dbdeck_test");
     assert!(!ui.sessions.borrow().contains_key(&root_key));
-    // Collapse still selects the database; expansion and active state are separate.
+    // Expansion and the active state are separate.
     database_button(&ui, "dbdeck_test").unwrap().emit_clicked();
-    until(|| ui.current_profile.borrow().as_ref().unwrap().database == "dbdeck_test");
+    assert_eq!(
+        ui.current_profile.borrow().as_ref().unwrap().database,
+        "dbdeck_test"
+    );
 
     let current_key = profile_session_key(ui.current_profile.borrow().as_ref().unwrap());
     let current_pool = ui.pool.borrow().clone().unwrap();

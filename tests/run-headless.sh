@@ -3,7 +3,7 @@
 set -euo pipefail
 root=$(mktemp -d /tmp/dbdeck-gui-XXXXXX)
 mkdir -m 700 "$root/runtime"
-export XDG_RUNTIME_DIR="$root/runtime" XDG_CONFIG_HOME="$root/config" XDG_DATA_HOME="$root/data" XDG_CACHE_HOME="$root/cache"
+export XDG_RUNTIME_DIR="$root/runtime" XDG_CONFIG_HOME="$root/config" XDG_DATA_HOME="$root/data" XDG_CACHE_HOME="$root/cache" XDG_STATE_HOME="$root/state"
 unset DISPLAY WAYLAND_DISPLAY HYPRLAND_INSTANCE_SIGNATURE SESSION_MANAGER
 export QT_QPA_PLATFORM=offscreen LIBGL_ALWAYS_SOFTWARE=1 QT_QUICK_BACKEND=software
 export GTK_A11Y=none GIO_USE_VFS=local GSETTINGS_BACKEND=memory

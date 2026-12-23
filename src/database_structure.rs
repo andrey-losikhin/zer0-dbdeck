@@ -314,16 +314,48 @@ impl DbPool {
                     connection.rollback().await.map_err(|e| e.to_string())?;
                     return Ok(comparison_metadata(columns, constraints, indexes));
                 }
-                let ddl = if object.kind == DbObjectKind::View {
+                let mut ddl = if matches!(
+                    object.kind,
+                    DbObjectKind::View | DbObjectKind::MaterializedView
+                ) {
                     let definition: String = sqlx::query_scalar("SELECT CASE WHEN c.relkind='m' THEN 'CREATE MATERIALIZED VIEW ' ELSE 'CREATE VIEW ' END || pg_catalog.quote_ident(n.nspname) || '.' || pg_catalog.quote_ident(c.relname) || ' AS ' || pg_catalog.pg_get_viewdef(c.oid,true) FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname=$1 AND c.relname=$2 AND c.relkind IN ('v','m')").bind(&object.schema).bind(&object.name).fetch_one(&mut *connection).await.map_err(|e| e.to_string())?;
                     definition
                 } else {
                     postgres_ddl(&qualified, &columns, &constraints, &indexes)
                 };
+                let foreign: Option<(String, String)> = if object.kind == DbObjectKind::ForeignTable
+                {
+                    sqlx::query_as(
+                        "SELECT pg_catalog.quote_ident(s.srvname), \
+                                COALESCE((SELECT pg_catalog.string_agg(pg_catalog.quote_ident(o.option_name) \
+                                    || ' ' || pg_catalog.quote_literal(o.option_value), ', ') \
+                                  FROM pg_catalog.pg_options_to_table(f.ftoptions) o), '') \
+                         FROM pg_catalog.pg_foreign_table f \
+                         JOIN pg_catalog.pg_foreign_server s ON s.oid = f.ftserver \
+                         JOIN pg_catalog.pg_class c ON c.oid = f.ftrelid \
+                         JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+                         WHERE n.nspname = $1 AND c.relname = $2",
+                    )
+                    .bind(&object.schema)
+                    .bind(&object.name)
+                    .fetch_optional(&mut *connection)
+                    .await
+                    .map_err(|e| e.to_string())?
+                } else {
+                    None
+                };
+                if let Some((server, options)) = &foreign {
+                    ddl = foreign_ddl(&ddl, server, options);
+                }
                 connection.rollback().await.map_err(|e| e.to_string())?;
                 let mut ddl_note = String::from(
                     "Базовый DDL PostgreSQL: столбцы, defaults, identity/generated, ограничения и индексы. Владельцы, права, параметры хранения, секционирование и отдельные sequence/domain/type не включены; для точной копии схемы нужен pg_dump.",
                 );
+                if foreign.is_some() {
+                    ddl_note.push_str(
+                        " Для внешней таблицы не включены сервер и параметры отдельных столбцов.",
+                    );
+                }
                 let ddl = if temporary {
                     ddl_note = "Временная таблица принадлежит исходной SQL-сессии. DDL показан справочно: pg_temp_N и ON COMMIT не переносятся в новую вкладку. Открытие для выполнения отключено.".into();
                     format!("-- {ddl_note}\n{ddl}")
@@ -492,6 +524,17 @@ impl DbPool {
         }
     }
 }
+/// Turns the plain table statement into the one of a foreign table.
+fn foreign_ddl(ddl: &str, server: &str, options: &str) -> String {
+    let ddl = ddl.replacen("CREATE TABLE ", "CREATE FOREIGN TABLE ", 1);
+    let options = if options.is_empty() {
+        String::new()
+    } else {
+        format!(" OPTIONS ({options})")
+    };
+    ddl.replacen("\n);", &format!("\n) SERVER {server}{options};"), 1)
+}
+
 fn postgres_ddl(
     qualified: &str,
     columns: &TableData,
