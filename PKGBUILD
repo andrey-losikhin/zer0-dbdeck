@@ -1,7 +1,7 @@
 # Build from the root of a DBDeck source checkout.
 pkgname=zer0-dbdeck
 pkgver=0.1.0
-pkgrel=1
+pkgrel=2
 pkgdesc='Native Wayland database client for PostgreSQL and MySQL/MariaDB'
 arch=('x86_64')
 url='https://github.com/andrey-losikhin/zer0-dbdeck'
